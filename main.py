@@ -4,6 +4,7 @@ from fastapi.responses import StreamingResponse
 import logging
 import json
 import time
+from collections import OrderedDict
 from copy import deepcopy
 from itertools import cycle
 import asyncio
@@ -130,6 +131,11 @@ def should_retry(status_code: int) -> bool:
     return status_code in RETRY_WITH_NEXT_KEY or status_code in RETRY_TRANSIENT
 
 
+SKIP_THOUGHT_SIGNATURE_VALIDATOR = "skip_thought_signature_validator"
+MAX_THOUGHT_SIGNATURE_CACHE = 4096
+thought_signature_cache: OrderedDict[str, dict] = OrderedDict()
+
+
 def detect_backend_mode(body: dict) -> str:
     """Resolve backend mode from explicit config first, then request model."""
     if BACKEND_MODE in {"generic", "gemini"}:
@@ -142,75 +148,157 @@ def detect_backend_mode(body: dict) -> str:
     return "generic"
 
 
-def _content_to_text(content) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        chunks = []
-        for item in content:
-            if isinstance(item, str):
-                chunks.append(item)
+def _get_thought_signature(tool_call: dict) -> str | None:
+    extra_content = tool_call.get("extra_content")
+    if not isinstance(extra_content, dict):
+        return None
+    google_meta = extra_content.get("google")
+    if not isinstance(google_meta, dict):
+        return None
+    signature = google_meta.get("thought_signature")
+    if isinstance(signature, str) and signature:
+        return signature
+    return None
+
+
+def _merge_dicts(base: dict, incoming: dict) -> dict:
+    merged = deepcopy(base)
+    for key, value in incoming.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_dicts(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
+def _set_thought_signature(
+    tool_call: dict, signature: str, cached_extra: dict | None = None
+) -> None:
+    if isinstance(cached_extra, dict):
+        existing_extra = tool_call.get("extra_content")
+        if isinstance(existing_extra, dict):
+            tool_call["extra_content"] = _merge_dicts(cached_extra, existing_extra)
+        else:
+            tool_call["extra_content"] = deepcopy(cached_extra)
+
+    extra_content = tool_call.get("extra_content")
+    if not isinstance(extra_content, dict):
+        extra_content = {}
+        tool_call["extra_content"] = extra_content
+
+    google_meta = extra_content.get("google")
+    if not isinstance(google_meta, dict):
+        google_meta = {}
+        extra_content["google"] = google_meta
+
+    if not (isinstance(google_meta.get("thought_signature"), str) and google_meta["thought_signature"]):
+        google_meta["thought_signature"] = signature
+
+
+def cache_thought_signature(tool_call_id: str | None, extra_content: dict | None) -> None:
+    if not isinstance(tool_call_id, str) or not tool_call_id:
+        return
+    if not isinstance(extra_content, dict):
+        return
+    if not _get_thought_signature({"extra_content": extra_content}):
+        return
+
+    thought_signature_cache[tool_call_id] = deepcopy(extra_content)
+    thought_signature_cache.move_to_end(tool_call_id)
+    while len(thought_signature_cache) > MAX_THOUGHT_SIGNATURE_CACHE:
+        thought_signature_cache.popitem(last=False)
+
+
+def cache_thought_signatures_from_response(response_data: dict) -> None:
+    for choice in response_data.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        for tool_call in message.get("tool_calls") or []:
+            if isinstance(tool_call, dict):
+                cache_thought_signature(tool_call.get("id"), tool_call.get("extra_content"))
+
+
+def process_stream_line_for_signatures(
+    line: str, pending_tool_calls: dict[tuple[int, int], dict]
+) -> None:
+    if not line.startswith("data:"):
+        return
+    payload = line[5:].strip()
+    if not payload or payload == "[DONE]":
+        return
+
+    try:
+        chunk = json.loads(payload)
+    except json.JSONDecodeError:
+        return
+
+    if not isinstance(chunk, dict):
+        return
+
+    for choice in chunk.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        choice_idx = choice.get("index", 0)
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        for tc in delta.get("tool_calls") or []:
+            if not isinstance(tc, dict):
                 continue
-            if not isinstance(item, dict):
-                chunks.append(json.dumps(item, ensure_ascii=False))
-                continue
+            tc_idx = tc.get("index", 0)
+            entry = pending_tool_calls.setdefault((choice_idx, tc_idx), {})
+            if isinstance(tc.get("id"), str) and tc["id"]:
+                entry["id"] = tc["id"]
+            if isinstance(tc.get("extra_content"), dict) and tc["extra_content"]:
+                existing = entry.get("extra_content")
+                if isinstance(existing, dict):
+                    entry["extra_content"] = _merge_dicts(existing, tc["extra_content"])
+                else:
+                    entry["extra_content"] = deepcopy(tc["extra_content"])
+            if entry.get("id") and entry.get("extra_content"):
+                cache_thought_signature(entry["id"], entry["extra_content"])
 
-            if item.get("type") == "text" and item.get("text"):
-                chunks.append(item["text"])
-            else:
-                chunks.append(json.dumps(item, ensure_ascii=False))
-        return "\n".join(chunk for chunk in chunks if chunk)
-    return json.dumps(content, ensure_ascii=False)
 
-
-def sanitize_gemini_messages(messages: list) -> list:
+def restore_gemini_thought_signatures(messages: list) -> tuple[list, int, int]:
     """
-    Rewrite tool-call history into plain text context.
+    Preserve OpenAI tool_calls history and restore Gemini thought_signature.
 
-    Gemini requires provider-specific metadata such as thought_signature for
-    functionCall history. OpenAI-compatible agents do not send it back, so we
-    drop prior function-call records while preserving any assistant prose and
-    the tool outputs that followed.
+    OpenAI-compatible clients often drop provider-specific `extra_content` when
+    replaying assistant tool_calls. We restore cached signatures by tool_call id
+    and fall back to Google's documented `skip_thought_signature_validator`
+    sentinel on the turn's first tool call when no signature is available.
     """
-    sanitized = []
-    tool_call_name_by_id = {}
+    restored_from_cache = 0
+    fallback_injected = 0
 
     for message in messages:
-        role = message.get("role")
-
-        if role == "assistant" and message.get("tool_calls"):
-            content_text = _content_to_text(message.get("content"))
-
-            for tool_call in message.get("tool_calls", []):
-                function_data = tool_call.get("function") or {}
-                tool_name = function_data.get("name") or "tool"
-                tool_call_id = tool_call.get("id")
-                if tool_call_id:
-                    tool_call_name_by_id[tool_call_id] = tool_name
-
-            # Do not echo raw tool invocation payloads back into the message
-            # history. Keep only any natural-language assistant text.
-            if content_text:
-                sanitized.append({"role": "assistant", "content": content_text})
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        tool_calls = message.get("tool_calls")
+        if not isinstance(tool_calls, list) or not tool_calls:
             continue
 
-        if role == "tool":
-            tool_call_id = message.get("tool_call_id")
-            tool_name = message.get("name") or tool_call_name_by_id.get(tool_call_id) or "tool"
-            tool_output = _content_to_text(message.get("content"))
-            sanitized.append(
-                {
-                    "role": "user",
-                    "content": f"Tool result from {tool_name}:\n{tool_output}",
-                }
-            )
-            continue
+        for tool_call in tool_calls:
+            if not isinstance(tool_call, dict) or _get_thought_signature(tool_call):
+                continue
+            tool_call_id = tool_call.get("id")
+            if isinstance(tool_call_id, str) and tool_call_id in thought_signature_cache:
+                cached_extra = thought_signature_cache[tool_call_id]
+                thought_signature_cache.move_to_end(tool_call_id)
+                cached_sig = _get_thought_signature({"extra_content": cached_extra})
+                if cached_sig:
+                    _set_thought_signature(tool_call, cached_sig, cached_extra)
+                    restored_from_cache += 1
 
-        sanitized.append(message)
+        first_tool_call = tool_calls[0]
+        if isinstance(first_tool_call, dict) and not _get_thought_signature(first_tool_call):
+            _set_thought_signature(first_tool_call, SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+            fallback_injected += 1
 
-    return sanitized
+    return messages, restored_from_cache, fallback_injected
 
 
 def prepare_chat_body(body: dict) -> dict:
@@ -220,14 +308,14 @@ def prepare_chat_body(body: dict) -> dict:
     prepared = deepcopy(body)
 
     if isinstance(prepared.get("messages"), list):
-        original_messages = prepared["messages"]
-        prepared["messages"] = sanitize_gemini_messages(original_messages)
-        if prepared["messages"] != original_messages:
-            logger.info("Sanitized tool-call history for Gemini-compatible backend")
-
-    if prepared.get("tools"):
-        # Gemini tool execution is more reliable when constrained to one call at a time.
-        prepared["parallel_tool_calls"] = False
+        prepared["messages"], restored_count, fallback_count = restore_gemini_thought_signatures(
+            prepared["messages"]
+        )
+        if restored_count or fallback_count:
+            logger.info(
+                "Prepared Gemini thought signatures "
+                f"(restored={restored_count}, fallback={fallback_count})"
+            )
 
     return prepared
 
@@ -467,6 +555,7 @@ async def list_models(authorization: str = Header(None)):
 async def chat_completion(request: Request, authorization: str = Header(None)):
     await verify_authorization(authorization)
     body = await request.json()
+    is_gemini = detect_backend_mode(body) == "gemini"
     body = prepare_chat_body(body)
     is_stream = body.get("stream", False)
 
@@ -480,9 +569,12 @@ async def chat_completion(request: Request, authorization: str = Header(None)):
             raise HTTPException(status_code=500, detail="Unexpected streaming error.")
 
         async def generate():
+            pending_tool_calls: dict[tuple[int, int], dict] = {}
             try:
                 async for line in response.aiter_lines():
                     if line:
+                        if is_gemini:
+                            process_stream_line_for_signatures(line, pending_tool_calls)
                         yield f"{line}\n\n"
             except Exception as e:
                 logger.error(f"Error during streaming: {str(e)}")
@@ -496,7 +588,10 @@ async def chat_completion(request: Request, authorization: str = Header(None)):
         return StreamingResponse(content=generate(), media_type="text/event-stream")
 
     else:
-        return await call_with_retry("/chat/completions", body)
+        result = await call_with_retry("/chat/completions", body)
+        if is_gemini and isinstance(result, dict):
+            cache_thought_signatures_from_response(result)
+        return result
 
 # ===== Embeddings（透传模式） =====
 @app.post("/v1/embeddings")

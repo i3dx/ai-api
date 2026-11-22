@@ -52,10 +52,10 @@
 - 将环境变量 `BACKEND_MODE` 设置为 `gemini`
 - 或在请求里使用以 `gemini` 开头的模型名，让服务自动识别
 
-Gemini 模式下会额外做两件事：
+Gemini 模式下会自动处理 `thought_signature` 兼容性问题（保留完整工具调用结构，不再降级为纯文本）：
 
-- 清洗历史消息中的工具调用记录，避免把不兼容的函数调用结构继续回传给 Gemini
-- 当请求包含 `tools` 时，自动设置 `parallel_tool_calls=false`
+- 在流式与非流式响应中自动提取并缓存每个 `tool_call.id` 对应的 `extra_content.google.thought_signature`
+- 当下游客户端在后续轮次丢弃 `extra_content` 时，自动按 `tool_call.id` 从缓存回填真实签名；若缓存未命中（如服务重启前的旧会话），则为该轮首个 `tool_call` 自动补充 `skip_thought_signature_validator` 兜底
 
 ## 环境要求
 
