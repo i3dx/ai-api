@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 import logging
 import json
 import time
@@ -45,7 +45,73 @@ if not BASE_URL:
 
 # ===== 错误分组 =====
 RETRY_WITH_NEXT_KEY = {429}   # 仅对明确可识别的限频场景继续轮询 Key
-RETRY_TRANSIENT = set()  # 其它错误直接返回上游结果，不再重试
+RETRY_TRANSIENT = {500, 502, 503, 504}  # 上游临时性故障，有限次重试
+MAX_TRANSIENT_RETRIES = 2
+TRANSIENT_RETRY_DELAY = 1.0
+UPSTREAM_TIMEOUT = httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0)
+
+
+def _default_error_type(status_code: int) -> str:
+    if status_code == 401:
+        return "authentication_error"
+    if status_code == 403:
+        return "permission_error"
+    if status_code == 429:
+        return "rate_limit_error"
+    if status_code >= 500:
+        return "upstream_error"
+    return "invalid_request_error"
+
+
+def build_openai_error_payload(status_code: int, detail) -> dict:
+    """Normalize FastAPI/upstream error details into standard OpenAI error JSON."""
+    message = None
+    error_type = _default_error_type(status_code)
+    code = status_code
+
+    parsed = detail
+    if isinstance(detail, str):
+        try:
+            parsed = json.loads(detail)
+        except json.JSONDecodeError:
+            parsed = detail
+
+    err_obj = None
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        err_obj = parsed[0].get("error") if isinstance(parsed[0].get("error"), dict) else parsed[0]
+    elif isinstance(parsed, dict):
+        err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+
+    if isinstance(err_obj, dict):
+        if isinstance(err_obj.get("message"), str) and err_obj["message"]:
+            message = err_obj["message"]
+        if isinstance(err_obj.get("status"), str) and err_obj["status"]:
+            error_type = err_obj["status"]
+        elif isinstance(err_obj.get("type"), str) and err_obj["type"]:
+            error_type = err_obj["type"]
+        if err_obj.get("code") is not None:
+            code = err_obj["code"]
+
+    if not message:
+        message = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
+
+    return {
+        "error": {
+            "message": message,
+            "type": error_type,
+            "param": None,
+            "code": code,
+        }
+    }
+
+
+@app.exception_handler(HTTPException)
+async def openai_http_exception_handler(request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=build_openai_error_payload(exc.status_code, exc.detail),
+        headers=exc.headers,
+    )
 
 # ===== 节流状态（基于发送时间） =====
 global_last_send_time = 0       # 全局上次发送时间
@@ -319,27 +385,100 @@ def prepare_chat_body(body: dict) -> dict:
 
     return prepared
 
+async def _pick_next_key(excluded_keys: set[str]) -> str | None:
+    if len(excluded_keys) >= len(API_KEYS):
+        return None
+    async with key_lock:
+        for _ in range(len(API_KEYS)):
+            candidate = next(key_cycle)
+            if candidate not in excluded_keys:
+                return candidate
+    return None
+
+
+def _handle_upstream_error_response(
+    status_code: int,
+    response_text: str,
+    headers,
+    api_key: str,
+    key_issue_tried: set[str],
+    transient_attempts: int,
+    is_stream: bool,
+) -> tuple[int, float]:
+    """Decide whether to retry (returning updated transient_attempts and delay) or raise."""
+    prefix = "[Stream] " if is_stream else ""
+
+    if status_code == 429:
+        kind = classify_429(response_text)
+        retry_after = headers.get("retry-after", str(RPM_COOLDOWN_SECONDS))
+        if kind == "tpm":
+            logger.warning(
+                f"{prefix}TPM quota exceeded with key **********{api_key[-6:]}. "
+                f"Retry-After: {retry_after}s. Stopping key rotation."
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=f"Token quota exceeded. Please retry after {retry_after}s.",
+                headers={"Retry-After": retry_after},
+            )
+        if kind == "rpm":
+            mark_rpm_cooldown(api_key)
+            key_issue_tried.add(api_key)
+            logger.warning(
+                f"{prefix}RPM rate limited (type={kind}) with key **********{api_key[-6:]} "
+                f"({len(key_issue_tried)}/{len(API_KEYS)} keys tried)."
+            )
+            return transient_attempts, 0.0
+
+        logger.warning(
+            f"{prefix}Unclassified 429 with key **********{api_key[-6:]}; "
+            "returning upstream response without retrying."
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=response_text,
+            headers={"Retry-After": retry_after} if "retry-after" in headers else None,
+        )
+
+    if status_code in RETRY_TRANSIENT:
+        next_transient = transient_attempts + 1
+        if next_transient <= MAX_TRANSIENT_RETRIES:
+            delay = TRANSIENT_RETRY_DELAY * next_transient
+            logger.warning(
+                f"{prefix}HTTP {status_code} (transient, retry {next_transient}/{MAX_TRANSIENT_RETRIES}) "
+                f"with key **********{api_key[-6:]}: {response_text[:200]}"
+            )
+            return next_transient, delay
+
+        logger.error(
+            f"{prefix}HTTP {status_code} persisted after {MAX_TRANSIENT_RETRIES} retries "
+            f"with key **********{api_key[-6:]}: {response_text[:200]}"
+        )
+        raise HTTPException(status_code=status_code, detail=response_text)
+
+    logger.error(
+        f"{prefix}Non-recoverable HTTP {status_code} with key **********{api_key[-6:]}: "
+        f"{response_text[:200]}"
+    )
+    raise HTTPException(status_code=status_code, detail=response_text)
+
+
 # ===== 非流式请求的重试处理 =====
 async def call_with_retry(path: str, body: dict = None, method: str = "POST"):
     """非流式请求：透传 body 到上游 API，自动轮询 Key 并重试"""
-    tried_keys = set()
-    last_exception = None
+    key_issue_tried: set[str] = set()
+    transient_attempts = 0
+    attempt = 0
 
-    while len(tried_keys) < len(API_KEYS):
-        async with key_lock:
-            api_key = next(key_cycle)
-
-        if api_key in tried_keys:
-            continue
-        tried_keys.add(api_key)
-        logger.info(f"Using API key (attempt {len(tried_keys)}/{len(API_KEYS)}): **********{api_key[-6:]}")
+    while (api_key := await _pick_next_key(key_issue_tried)) is not None:
+        attempt += 1
+        logger.info(f"Using API key (attempt {attempt}): **********{api_key[-6:]}")
 
         try:
-            # 节流控制（基于发送时间）
             await enforce_throttle(api_key)
 
             url = f"{BASE_URL}{path}"
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT) as client:
                 headers = {
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
@@ -353,106 +492,56 @@ async def call_with_retry(path: str, body: dict = None, method: str = "POST"):
                 logger.info(f"Request successful with key **********{api_key[-6:]}")
                 return response.json()
 
-            # 判断是否可重试
-            if should_retry(response.status_code):
-                # --- 差异化处理 429 ---
-                if response.status_code == 429:
-                    kind = classify_429(response.text)
-                    retry_after = response.headers.get("retry-after", str(RPM_COOLDOWN_SECONDS))
-                    if kind == "tpm":
-                        logger.warning(
-                            f"TPM quota exceeded with key **********{api_key[-6:]}. "
-                            f"Retry-After: {retry_after}s. Stopping key rotation."
-                        )
-                        raise HTTPException(
-                            status_code=429,
-                            detail=f"Token quota exceeded. Please retry after {retry_after}s.",
-                            headers={"Retry-After": retry_after},
-                        )
-                    elif kind == "rpm":
-                        # 明确识别为 RPM 限频时，才标记冷却并继续换 key
-                        mark_rpm_cooldown(api_key)
-                        logger.warning(
-                            f"RPM rate limited (type={kind}) with key **********{api_key[-6:]} "
-                            f"({len(tried_keys)}/{len(API_KEYS)} keys tried)."
-                        )
-                    else:
-                        logger.warning(
-                            f"Unclassified 429 with key **********{api_key[-6:]}; "
-                            "returning upstream response without retrying."
-                        )
-                        raise HTTPException(
-                            status_code=429,
-                            detail=response.text,
-                            headers={"Retry-After": retry_after} if "retry-after" in response.headers else None,
-                        )
-                else:
-                    error_type = "key-issue" if response.status_code in RETRY_WITH_NEXT_KEY else "transient"
-                    logger.warning(
-                        f"HTTP {response.status_code} ({error_type}) with key **********{api_key[-6:]} "
-                        f"({len(tried_keys)}/{len(API_KEYS)} keys tried): {response.text[:200]}"
-                    )
-                last_exception = httpx.HTTPStatusError(
-                    f"HTTP {response.status_code}",
-                    request=response.request,
-                    response=response,
-                )
-                continue  # enforce_throttle 会自动控制间隔
-
-            # 不可重试的错误，直接返回
-            logger.error(
-                f"Non-recoverable HTTP {response.status_code} with key **********{api_key[-6:]}: "
-                f"{response.text[:200]}"
+            transient_attempts, delay = _handle_upstream_error_response(
+                response.status_code,
+                response.text,
+                response.headers,
+                api_key,
+                key_issue_tried,
+                transient_attempts,
+                is_stream=False,
             )
-            raise HTTPException(status_code=response.status_code, detail=response.text)
-
-        except httpx.HTTPStatusError:
-            continue
+            if delay > 0:
+                await asyncio.sleep(delay)
 
         except HTTPException:
             raise
 
+        except httpx.ReadTimeout as e:
+            logger.error(f"Upstream read timeout with key **********{api_key[-6:]}: {str(e)}")
+            raise HTTPException(status_code=504, detail=f"Upstream request timed out: {str(e)}")
+
         except Exception as e:
+            transient_attempts += 1
             logger.error(f"Unexpected error with key **********{api_key[-6:]}: {str(e)}")
-            last_exception = e
-            continue
+            if transient_attempts > MAX_TRANSIENT_RETRIES:
+                raise HTTPException(status_code=502, detail=f"Upstream request failed: {str(e)}")
+            await asyncio.sleep(TRANSIENT_RETRY_DELAY * transient_attempts)
 
-    # 所有 key 都失败了
-    logger.error(f"All {len(API_KEYS)} API keys exhausted. Tried: {len(tried_keys)}")
+    logger.error(f"All {len(API_KEYS)} API keys exhausted. Tried: {len(key_issue_tried)}")
+    raise HTTPException(
+        status_code=429,
+        detail=f"All {len(API_KEYS)} API keys are rate limited. Please try again later.",
+    )
 
-    if isinstance(last_exception, httpx.HTTPStatusError):
-        status = last_exception.response.status_code
-        if status == 429:
-            raise HTTPException(status_code=429, detail=f"All {len(API_KEYS)} API keys are rate limited. Please try again later.")
-        elif status in {503, 502, 500, 504}:
-            raise HTTPException(status_code=status, detail="Service temporarily unavailable. Try again later.")
-        elif status in {401, 403}:
-            raise HTTPException(status_code=status, detail=f"All {len(API_KEYS)} API keys failed authentication/authorization.")
-
-    raise HTTPException(status_code=500, detail="All provider attempts failed.")
 
 # ===== 流式请求的重试处理 =====
 async def call_streaming_with_retry(path: str, body: dict):
     """流式请求：透传 body 到上游 API，返回 httpx 流式响应和使用的 API key"""
-    tried_keys = set()
+    key_issue_tried: set[str] = set()
+    transient_attempts = 0
+    attempt = 0
 
-    last_exception = None
-
-    while len(tried_keys) < len(API_KEYS):
-        async with key_lock:
-            api_key = next(key_cycle)
-
-        if api_key in tried_keys:
-            continue
-        tried_keys.add(api_key)
-        logger.info(f"Using API key (stream, attempt {len(tried_keys)}/{len(API_KEYS)}): **********{api_key[-6:]}")
+    while (api_key := await _pick_next_key(key_issue_tried)) is not None:
+        attempt += 1
+        logger.info(f"Using API key (stream, attempt {attempt}): **********{api_key[-6:]}")
+        client = None
 
         try:
-            # 节流控制（基于发送时间）
             await enforce_throttle(api_key)
 
             url = f"{BASE_URL}{path}"
-            client = httpx.AsyncClient(timeout=120.0)
+            client = httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT)
             request = client.build_request(
                 "POST",
                 url,
@@ -468,81 +557,48 @@ async def call_streaming_with_retry(path: str, body: dict):
                 logger.info(f"Streaming request successful with key **********{api_key[-6:]}")
                 return response, client, api_key
 
-            # 非 200，读取响应体后关闭
             error_body = await response.aread()
             await response.aclose()
             await client.aclose()
+            client = None
 
-            if should_retry(response.status_code):
-                # --- 差异化处理 429 ---
-                if response.status_code == 429:
-                    kind = classify_429(error_body.decode())
-                    retry_after = response.headers.get("retry-after", str(RPM_COOLDOWN_SECONDS))
-                    if kind == "tpm":
-                        logger.warning(
-                            f"[Stream] TPM quota exceeded with key **********{api_key[-6:]}. "
-                            f"Retry-After: {retry_after}s. Stopping key rotation."
-                        )
-                        raise HTTPException(
-                            status_code=429,
-                            detail=f"Token quota exceeded. Please retry after {retry_after}s.",
-                            headers={"Retry-After": retry_after},
-                        )
-                    elif kind == "rpm":
-                        # 明确识别为 RPM 限频时，才标记冷却并继续换 key
-                        mark_rpm_cooldown(api_key)
-                        logger.warning(
-                            f"[Stream] RPM rate limited (type={kind}) with key **********{api_key[-6:]} "
-                            f"({len(tried_keys)}/{len(API_KEYS)} keys tried)."
-                        )
-                    else:
-                        logger.warning(
-                            f"[Stream] Unclassified 429 with key **********{api_key[-6:]}; "
-                            "returning upstream response without retrying."
-                        )
-                        raise HTTPException(
-                            status_code=429,
-                            detail=error_body.decode(),
-                            headers={"Retry-After": retry_after} if "retry-after" in response.headers else None,
-                        )
-                else:
-                    error_type = "key-issue" if response.status_code in RETRY_WITH_NEXT_KEY else "transient"
-                    logger.warning(
-                        f"HTTP {response.status_code} ({error_type}) in streaming with key **********{api_key[-6:]} "
-                        f"({len(tried_keys)}/{len(API_KEYS)} keys tried): {error_body.decode()[:200]}"
-                    )
-                last_exception = httpx.HTTPStatusError(
-                    f"HTTP {response.status_code}",
-                    request=response.request,
-                    response=response,
-                )
-                continue  # enforce_throttle 会自动控制间隔
-            else:
-                logger.error(
-                    f"Non-recoverable HTTP {response.status_code} in streaming with key **********{api_key[-6:]}"
-                )
-                raise HTTPException(status_code=response.status_code, detail=error_body.decode())
+            transient_attempts, delay = _handle_upstream_error_response(
+                response.status_code,
+                error_body.decode(errors="replace"),
+                response.headers,
+                api_key,
+                key_issue_tried,
+                transient_attempts,
+                is_stream=True,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
 
         except HTTPException:
+            if client is not None:
+                await client.aclose()
             raise
 
+        except httpx.ReadTimeout as e:
+            if client is not None:
+                await client.aclose()
+            logger.error(f"[Stream] Upstream read timeout with key **********{api_key[-6:]}: {str(e)}")
+            raise HTTPException(status_code=504, detail=f"Upstream streaming request timed out: {str(e)}")
+
         except Exception as e:
+            if client is not None:
+                await client.aclose()
+            transient_attempts += 1
             logger.error(f"Unexpected streaming error with key **********{api_key[-6:]}: {str(e)}")
-            continue
+            if transient_attempts > MAX_TRANSIENT_RETRIES:
+                raise HTTPException(status_code=502, detail=f"Upstream streaming request failed: {str(e)}")
+            await asyncio.sleep(TRANSIENT_RETRY_DELAY * transient_attempts)
 
-    # 所有 key 都失败，按实际错误码分类返回
-    logger.error(f"All {len(API_KEYS)} API keys exhausted for streaming. Tried: {len(tried_keys)}")
-
-    if isinstance(last_exception, httpx.HTTPStatusError):
-        status = last_exception.response.status_code
-        if status == 429:
-            raise HTTPException(status_code=429, detail=f"All {len(API_KEYS)} API keys are rate limited. Please try again later.")
-        elif status in {503, 502, 500, 504}:
-            raise HTTPException(status_code=status, detail="Service temporarily unavailable. Try again later.")
-        elif status in {401, 403}:
-            raise HTTPException(status_code=status, detail=f"All {len(API_KEYS)} API keys failed authentication/authorization.")
-
-    raise HTTPException(status_code=500, detail="All provider attempts failed.")
+    logger.error(f"All {len(API_KEYS)} API keys exhausted for streaming. Tried: {len(key_issue_tried)}")
+    raise HTTPException(
+        status_code=429,
+        detail=f"All {len(API_KEYS)} API keys are rate limited. Please try again later.",
+    )
 
 # ===== 模型列表 =====
 @app.get("/v1/models")
