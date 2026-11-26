@@ -48,7 +48,7 @@ RETRY_WITH_NEXT_KEY = {429}   # 仅对明确可识别的限频场景继续轮询
 RETRY_TRANSIENT = {500, 502, 503, 504}  # 上游临时性故障，有限次重试
 MAX_TRANSIENT_RETRIES = 2
 TRANSIENT_RETRY_DELAY = 1.0
-UPSTREAM_TIMEOUT = httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0)
+UPSTREAM_TIMEOUT = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
 
 
 def _default_error_type(status_code: int) -> str:
