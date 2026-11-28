@@ -275,57 +275,148 @@ def cache_thought_signature(tool_call_id: str | None, extra_content: dict | None
         thought_signature_cache.popitem(last=False)
 
 
-def cache_thought_signatures_from_response(response_data: dict) -> None:
+def normalize_and_cache_gemini_response(response_data: dict) -> None:
+    saw_content = False
+    saw_tool_calls = False
+    finish_reasons: list[str] = []
+
     for choice in response_data.get("choices") or []:
         if not isinstance(choice, dict):
             continue
         message = choice.get("message")
         if not isinstance(message, dict):
             continue
-        for tool_call in message.get("tool_calls") or []:
-            if isinstance(tool_call, dict):
-                cache_thought_signature(tool_call.get("id"), tool_call.get("extra_content"))
+
+        if message.get("content") or message.get("reasoning_content"):
+            saw_content = True
+
+        tool_calls = message.get("tool_calls") or []
+        if isinstance(tool_calls, list) and tool_calls:
+            saw_tool_calls = True
+            for tool_call in tool_calls:
+                if isinstance(tool_call, dict):
+                    cache_thought_signature(tool_call.get("id"), tool_call.get("extra_content"))
+            if choice.get("finish_reason") == "stop":
+                choice["finish_reason"] = "tool_calls"
+
+        finish_reason = choice.get("finish_reason")
+        if isinstance(finish_reason, str) and finish_reason:
+            finish_reasons.append(finish_reason)
+
+    if not saw_content and not saw_tool_calls:
+        logger.warning(
+            "Gemini response returned empty content and no tool_calls "
+            f"(finish_reasons={finish_reasons})"
+        )
 
 
-def process_stream_line_for_signatures(
-    line: str, pending_tool_calls: dict[tuple[int, int], dict]
-) -> None:
+def process_stream_line_for_gemini(
+    line: str,
+    pending_tool_calls: dict[tuple[int, int], dict],
+    stream_state: dict | None = None,
+) -> str:
+    """
+    Extract thought_signatures and normalize Gemini SSE quirks for OpenAI clients.
+
+    Google's /v1beta/openai stream may omit `delta.tool_calls[].index` (causing
+    strict OpenAI clients such as Open WebUI to silently drop tool calls and
+    render empty messages) or emit `finish_reason: "stop"` after tool_calls.
+    """
     if not line.startswith("data:"):
-        return
+        return line
     payload = line[5:].strip()
-    if not payload or payload == "[DONE]":
-        return
+    if not payload:
+        return line
+
+    if stream_state is None:
+        stream_state = {}
+    next_idx_map = stream_state.setdefault("next_tc_index", {})
+    id_to_index = stream_state.setdefault("id_to_index", {})
+    saw_tool_calls = stream_state.setdefault("saw_tool_calls", set())
+    finish_reasons = stream_state.setdefault("finish_reasons", [])
+
+    if payload == "[DONE]":
+        stream_state["saw_done"] = True
+        return line
 
     try:
         chunk = json.loads(payload)
     except json.JSONDecodeError:
-        return
+        return line
 
     if not isinstance(chunk, dict):
-        return
+        return line
+
+    changed = False
 
     for choice in chunk.get("choices") or []:
         if not isinstance(choice, dict):
             continue
-        choice_idx = choice.get("index", 0)
+        raw_choice_idx = choice.get("index")
+        choice_idx = raw_choice_idx if isinstance(raw_choice_idx, int) else 0
         delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            continue
-        for tc in delta.get("tool_calls") or []:
-            if not isinstance(tc, dict):
-                continue
-            tc_idx = tc.get("index", 0)
-            entry = pending_tool_calls.setdefault((choice_idx, tc_idx), {})
-            if isinstance(tc.get("id"), str) and tc["id"]:
-                entry["id"] = tc["id"]
-            if isinstance(tc.get("extra_content"), dict) and tc["extra_content"]:
-                existing = entry.get("extra_content")
-                if isinstance(existing, dict):
-                    entry["extra_content"] = _merge_dicts(existing, tc["extra_content"])
-                else:
-                    entry["extra_content"] = deepcopy(tc["extra_content"])
-            if entry.get("id") and entry.get("extra_content"):
-                cache_thought_signature(entry["id"], entry["extra_content"])
+        if isinstance(delta, dict):
+            if delta.get("content") or delta.get("reasoning_content"):
+                stream_state["saw_content"] = True
+
+            tool_calls = delta.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                saw_tool_calls.add(choice_idx)
+                for pos, tc in enumerate(tool_calls):
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_id = tc.get("id") if isinstance(tc.get("id"), str) and tc["id"] else None
+                    raw_tc_idx = tc.get("index")
+
+                    if isinstance(raw_tc_idx, int):
+                        tc_idx = raw_tc_idx
+                        next_idx_map[choice_idx] = max(next_idx_map.get(choice_idx, 0), tc_idx + 1)
+                        if tc_id:
+                            id_to_index[(choice_idx, tc_id)] = tc_idx
+                    else:
+                        if tc_id and (choice_idx, tc_id) in id_to_index:
+                            tc_idx = id_to_index[(choice_idx, tc_id)]
+                        elif tc_id:
+                            tc_idx = next_idx_map.get(choice_idx, 0)
+                            next_idx_map[choice_idx] = tc_idx + 1
+                            id_to_index[(choice_idx, tc_id)] = tc_idx
+                        else:
+                            active_idx = next_idx_map.get(choice_idx, 0) - 1
+                            tc_idx = active_idx if active_idx >= 0 else pos
+                        tc["index"] = tc_idx
+                        changed = True
+                        stream_state["normalized_index"] = True
+
+                    func_data = tc.get("function")
+                    has_name = isinstance(func_data, dict) and bool(func_data.get("name"))
+                    if "type" not in tc and (tc_id or has_name):
+                        tc["type"] = "function"
+                        changed = True
+
+                    entry = pending_tool_calls.setdefault((choice_idx, tc_idx), {})
+                    if tc_id:
+                        entry["id"] = tc_id
+                    if isinstance(tc.get("extra_content"), dict) and tc["extra_content"]:
+                        existing = entry.get("extra_content")
+                        if isinstance(existing, dict):
+                            entry["extra_content"] = _merge_dicts(existing, tc["extra_content"])
+                        else:
+                            entry["extra_content"] = deepcopy(tc["extra_content"])
+                    if entry.get("id") and entry.get("extra_content"):
+                        cache_thought_signature(entry["id"], entry["extra_content"])
+
+        finish_reason = choice.get("finish_reason")
+        if isinstance(finish_reason, str) and finish_reason:
+            if finish_reason == "stop" and choice_idx in saw_tool_calls:
+                choice["finish_reason"] = "tool_calls"
+                finish_reason = "tool_calls"
+                changed = True
+                stream_state["normalized_finish_reason"] = True
+            finish_reasons.append(finish_reason)
+
+    if changed:
+        return f"data: {json.dumps(chunk, ensure_ascii=False)}"
+    return line
 
 
 def restore_gemini_thought_signatures(messages: list) -> tuple[list, int, int]:
@@ -626,17 +717,35 @@ async def chat_completion(request: Request, authorization: str = Header(None)):
 
         async def generate():
             pending_tool_calls: dict[tuple[int, int], dict] = {}
+            stream_state: dict = {}
             try:
                 async for line in response.aiter_lines():
                     if line:
                         if is_gemini:
-                            process_stream_line_for_signatures(line, pending_tool_calls)
+                            line = process_stream_line_for_gemini(
+                                line, pending_tool_calls, stream_state
+                            )
+                        elif line.startswith("data:") and line[5:].strip() == "[DONE]":
+                            stream_state["saw_done"] = True
                         yield f"{line}\n\n"
             except Exception as e:
                 logger.error(f"Error during streaming: {str(e)}")
                 yield f"data: {json.dumps({'error': f'Streaming interrupted: {str(e)}'})}\n\n"
             finally:
-                yield "data: [DONE]\n\n"
+                if not stream_state.get("saw_done"):
+                    yield "data: [DONE]\n\n"
+                if is_gemini:
+                    if stream_state.get("normalized_index") or stream_state.get("normalized_finish_reason"):
+                        logger.info(
+                            "Normalized Gemini stream tool_calls "
+                            f"(index={bool(stream_state.get('normalized_index'))}, "
+                            f"finish_reason={bool(stream_state.get('normalized_finish_reason'))})"
+                        )
+                    if not stream_state.get("saw_content") and not stream_state.get("saw_tool_calls"):
+                        logger.warning(
+                            "Gemini stream finished with empty content and no tool_calls "
+                            f"(finish_reasons={stream_state.get('finish_reasons', [])})"
+                        )
                 logger.info(f"Streaming completely finished with key **********{used_api_key[-6:]}")
                 await response.aclose()
                 await client.aclose()
@@ -646,7 +755,7 @@ async def chat_completion(request: Request, authorization: str = Header(None)):
     else:
         result = await call_with_retry("/chat/completions", body)
         if is_gemini and isinstance(result, dict):
-            cache_thought_signatures_from_response(result)
+            normalize_and_cache_gemini_response(result)
         return result
 
 # ===== Embeddings（透传模式） =====
