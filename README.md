@@ -40,22 +40,26 @@
 
 默认会对以下状态码进行重试：
 
-- `429`、`401`、`403`：认为当前 Key 不可用，尝试切换下一个 Key
-- `408`、`500`、`502`、`503`、`504`：认为属于临时故障，继续尝试
+- `429`（识别为 RPM 频率限制）：标记当前 Key 冷却，并尝试切换下一个 Key 轮询；若为 TPM/Quota 超限或无法分类的 `429`，则立即停止轮询并将结果直接返回给下游
+- `500`、`502`、`503`、`504` 及上游网络/连接异常：认为属于临时故障，采用递增退避（`1s`、`2s`）最多重试 `2` 次
+- `401`、`403`、`408` 等非临时性客户端/鉴权错误：直接透传返回，不再重试或换 Key
+
+上游请求默认超时配置为：连接 `15s`、读取 `180s`、写入 `30s`、连接池 `15s`；若发生读取超时，服务会直接返回 `504`。
 
 ## 兼容后端
 
-默认模式是 `generic`，适用于标准的 OpenAI 兼容接口。
+当 `BACKEND_MODE` **未设置**时，服务会按请求中的 `model` 自动判断后端模式：
 
-当后端为 Gemini 兼容接口时，可以：
+- 模型名以 `gemini` 开头（不区分大小写）时自动进入 `gemini` 模式
+- 其他情况默认使用 `generic`（标准 OpenAI 兼容接口）
 
-- 将环境变量 `BACKEND_MODE` 设置为 `gemini`
-- 或在请求里使用以 `gemini` 开头的模型名，让服务自动识别
+如果显式将 `BACKEND_MODE` 配置为 `generic` 或 `gemini`，则会强制使用对应模式并覆盖自动识别。
 
-Gemini 模式下会自动处理 `thought_signature` 兼容性问题（保留完整工具调用结构，不再降级为纯文本）：
+Gemini 模式下会自动处理 OpenAI 客户端与 Google `/v1beta/openai` 兼容接口之间的差异（保留完整工具调用结构，不再降级为纯文本）：
 
-- 在流式与非流式响应中自动提取并缓存每个 `tool_call.id` 对应的 `extra_content.google.thought_signature`
+- 在流式与非流式响应中自动提取并缓存每个 `tool_call.id` 对应的 `extra_content.google.thought_signature`（进程内 LRU 内存缓存，上限 `4096` 条，服务重启后清空）
 - 当下游客户端在后续轮次丢弃 `extra_content` 时，自动按 `tool_call.id` 从缓存回填真实签名；若缓存未命中（如服务重启前的旧会话），则为该轮首个 `tool_call` 自动补充 `skip_thought_signature_validator` 兜底
+- 自动规范化工具调用响应：为流式响应中缺失 `delta.tool_calls[].index` 的分片补全 `index`（及按需补全 `type: "function"`），并将携带 `tool_calls` 但返回 `finish_reason: "stop"` 的响应修正为 `"tool_calls"`，改善 Open WebUI 等严格客户端的兼容性
 
 ## 环境要求
 
@@ -73,7 +77,7 @@ pip install -r requirements.txt
 ### 2. 配置环境变量
 
 项目默认读取根目录下的 `.env` 文件。
-你可以直接复制 [`.env.example`](c:\Users\Jackson\gitWorks\ai-api\.env.example) 为 `.env` 后再修改。
+你可以直接复制 [`.env.example`](.env.example) 为 `.env` 后再修改。
 
 示例：
 
@@ -84,17 +88,19 @@ BASE_URL="https://api.openai.com/v1"
 BACKEND_MODE="generic"
 GLOBAL_THROTTLE_INTERVAL=1.0
 KEY_THROTTLE_INTERVAL=6.0
+RPM_COOLDOWN_SECONDS=60.0
 ```
 
 配置项说明：
 
-- `API_KEYS`：上游 API Key 列表，必填
-- `ALLOWED_TOKENS`：允许客户端访问本服务的 Bearer Token 列表，必填
-- `BASE_URL`：上游兼容接口地址，必填
-- `BACKEND_MODE`：后端模式，可选值为 `generic` 或 `gemini`
-- `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒
-- `KEY_THROTTLE_INTERVAL`：同一个 Key 两次使用之间的最小间隔，单位秒
-- `ENV_FILE`：可选，用于指定另一个环境文件路径
+- `API_KEYS`：上游 API Key 列表（JSON 数组格式），必填
+- `ALLOWED_TOKENS`：允许客户端访问本服务的 Bearer Token 列表（JSON 数组格式），必填
+- `BASE_URL`：上游兼容接口地址，必填，末尾**不要带 `/`**（如 OpenAI 为 `https://api.openai.com/v1`，Gemini OpenAI 兼容端点为 `https://generativelanguage.googleapis.com/v1beta/openai`）
+- `BACKEND_MODE`：后端模式，可选，支持 `generic` 或 `gemini`，默认不设置（未设置时按 `model` 是否以 `gemini` 开头自动识别；如需启用自动识别，请删除或注释该项，不要留空值 `BACKEND_MODE=`）
+- `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒，默认 `1.0`
+- `KEY_THROTTLE_INTERVAL`：同一个 Key 两次使用之间的最小间隔，单位秒，默认 `6.0`
+- `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 冷却时长，同时作为上游未返回 `Retry-After` 响应头时的默认回退秒数，默认 `60.0`
+- `ENV_FILE`：可选，用于指定另一个环境文件路径，默认 `.env`
 
 ### 3. 本地运行
 
@@ -212,15 +218,18 @@ Content-Type: application/json
 
 ## 返回行为说明
 
-- 对外接口尽量保持 OpenAI 兼容风格
-- 非流式请求会返回上游 JSON 结果
-- 流式请求会以 `text/event-stream` 方式转发
-- 当所有 Key 都失败时，服务会返回聚合后的错误信息
+- 对外接口保持 OpenAI 兼容风格
+- 非流式请求直接返回上游 JSON 结果（Gemini 模式下会附带缓存签名并规范化 `finish_reason`）
+- 流式请求以 `text/event-stream` 方式转发；若上游流结束时未发送 `data: [DONE]`，代理会自动补发
+- 错误响应统一规范化为 OpenAI 标准格式：`{"error": {"message": ..., "type": ..., "param": null, "code": ...}}`
+- 当所有 Key 都因 RPM 限流耗尽时，服务会返回 `429` 及所有 Key 均受限的提示信息
 
 ## 项目结构
 
-- `main.py`：主应用入口、路由、转发与重试逻辑
+- `main.py`：主应用入口、路由、节流、重试、错误处理与 Gemini 兼容逻辑
 - `app/config.py`：环境变量与配置加载
+- `app/__init__.py`：`app` 包初始化文件
+- `.env.example`：环境变量配置示例
 - `Dockerfile`：容器构建配置
 - `requirements.txt`：Python 依赖
 
