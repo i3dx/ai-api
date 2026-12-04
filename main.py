@@ -39,6 +39,7 @@ KEY_THROTTLE_INTERVAL = config.settings.KEY_THROTTLE_INTERVAL
 RPM_COOLDOWN_SECONDS = config.settings.RPM_COOLDOWN_SECONDS
 BASE_URL = getattr(config.settings, "BASE_URL", None)
 BACKEND_MODE = getattr(config.settings, "BACKEND_MODE", None)
+GEMINI_INCLUDE_THOUGHTS = bool(getattr(config.settings, "GEMINI_INCLUDE_THOUGHTS", False))
 
 if not BASE_URL:
     raise RuntimeError("BASE_URL is required")
@@ -201,6 +202,15 @@ SKIP_THOUGHT_SIGNATURE_VALIDATOR = "skip_thought_signature_validator"
 MAX_THOUGHT_SIGNATURE_CACHE = 4096
 thought_signature_cache: OrderedDict[str, dict] = OrderedDict()
 
+GEMINI_25_THINKING_BUDGET_MAP = {
+    "minimal": 1024,
+    "low": 1024,
+    "medium": 8192,
+    "high": 24576,
+    "xhigh": 24576,
+}
+GEMINI_SUPPORTED_THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
+
 
 def detect_backend_mode(body: dict) -> str:
     """Resolve backend mode from explicit config first, then request model."""
@@ -212,6 +222,126 @@ def detect_backend_mode(body: dict) -> str:
         return "gemini"
 
     return "generic"
+
+
+def _is_gemini_25_model(model: str) -> bool:
+    model_lower = model.strip().lower()
+    return "gemini-2.5" in model_lower or "gemini-2-5" in model_lower
+
+
+def _is_gemini_4_model(model: str) -> bool:
+    model_lower = model.strip().lower()
+    return "gemini-4" in model_lower
+
+
+def convert_reasoning_effort_to_gemini_thinking_config(body: dict) -> bool:
+    """
+    Convert OpenAI `reasoning_effort` into Gemini `extra_body.google.thinking_config`
+    with `include_thoughts: True`.
+
+    Gemini's OpenAI compatibility layer does not allow combining `reasoning_effort`
+    with `thinking_level` / `thinking_budget`, so `reasoning_effort` is removed once
+    converted. When `reasoning_effort` is `"none"` (explicitly disabling thinking),
+    it is left untouched.
+    """
+    if "reasoning_effort" not in body or body.get("reasoning_effort") is None:
+        return False
+
+    effort = str(body.get("reasoning_effort")).strip().lower()
+    if not effort or effort == "none":
+        return False
+    if effort not in GEMINI_SUPPORTED_THINKING_LEVELS:
+        return False
+
+    extra_body = body.get("extra_body")
+    if not isinstance(extra_body, dict):
+        extra_body = {}
+        body["extra_body"] = extra_body
+
+    google_cfg = extra_body.get("google")
+    if not isinstance(google_cfg, dict):
+        google_cfg = {}
+        extra_body["google"] = google_cfg
+
+    thinking_cfg = google_cfg.get("thinking_config")
+    if not isinstance(thinking_cfg, dict):
+        thinking_cfg = {}
+        google_cfg["thinking_config"] = thinking_cfg
+
+    has_explicit_thinking = (
+        "thinking_level" in thinking_cfg or "thinking_budget" in thinking_cfg
+    )
+    if not has_explicit_thinking:
+        model = str(body.get("model") or "")
+        if _is_gemini_25_model(model):
+            thinking_cfg["thinking_budget"] = GEMINI_25_THINKING_BUDGET_MAP[effort]
+        else:
+            thinking_cfg["thinking_level"] = (
+                "low" if effort == "minimal" and _is_gemini_4_model(model) else effort
+            )
+
+    if "include_thoughts" not in thinking_cfg:
+        thinking_cfg["include_thoughts"] = True
+
+    body.pop("reasoning_effort", None)
+    return True
+
+
+def normalize_and_extract_gemini_usage(usage: dict | None) -> dict | None:
+    """
+    Extract thinking/reasoning tokens from Gemini OpenAI-compatible usage payloads.
+
+    Gemini Developer API's `/v1beta/openai` layer often omits
+    `completion_tokens_details.reasoning_tokens` even though `total_tokens` includes
+    thinking tokens. When absent, infer it from `total_tokens - prompt_tokens - completion_tokens`
+    and backfill `completion_tokens_details.reasoning_tokens` for downstream clients.
+    """
+    if not isinstance(usage, dict):
+        return None
+
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    total_tokens = usage.get("total_tokens")
+    details = usage.get("completion_tokens_details")
+    explicit_reasoning = (
+        details.get("reasoning_tokens")
+        if isinstance(details, dict)
+        else None
+    )
+
+    changed = False
+    inferred = False
+    reasoning_tokens: int | None = None
+
+    if isinstance(explicit_reasoning, int) and not isinstance(explicit_reasoning, bool) and explicit_reasoning >= 0:
+        reasoning_tokens = explicit_reasoning
+    elif (
+        isinstance(prompt_tokens, int)
+        and not isinstance(prompt_tokens, bool)
+        and isinstance(completion_tokens, int)
+        and not isinstance(completion_tokens, bool)
+        and isinstance(total_tokens, int)
+        and not isinstance(total_tokens, bool)
+    ):
+        reasoning_tokens = max(0, total_tokens - prompt_tokens - completion_tokens)
+        inferred = True
+        if not isinstance(details, dict):
+            details = {}
+            usage["completion_tokens_details"] = details
+        details["reasoning_tokens"] = reasoning_tokens
+        changed = True
+
+    if reasoning_tokens is None and prompt_tokens is None and completion_tokens is None and total_tokens is None:
+        return None
+
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "total_tokens": total_tokens,
+        "inferred": inferred,
+        "changed": changed,
+    }
 
 
 def _get_thought_signature(tool_call: dict) -> str | None:
@@ -303,6 +433,17 @@ def normalize_and_cache_gemini_response(response_data: dict) -> None:
         if isinstance(finish_reason, str) and finish_reason:
             finish_reasons.append(finish_reason)
 
+    usage_summary = normalize_and_extract_gemini_usage(response_data.get("usage"))
+    if usage_summary:
+        logger.info(
+            "Gemini usage "
+            f"(prompt={usage_summary['prompt_tokens']}, "
+            f"completion={usage_summary['completion_tokens']}, "
+            f"reasoning={usage_summary['reasoning_tokens']}, "
+            f"total={usage_summary['total_tokens']}, "
+            f"inferred={usage_summary['inferred']})"
+        )
+
     if not saw_content and not saw_tool_calls:
         logger.warning(
             "Gemini response returned empty content and no tool_calls "
@@ -316,7 +457,8 @@ def process_stream_line_for_gemini(
     stream_state: dict | None = None,
 ) -> str:
     """
-    Extract thought_signatures and normalize Gemini SSE quirks for OpenAI clients.
+    Extract thought_signatures, backfill reasoning_tokens usage, and normalize Gemini SSE quirks
+    for OpenAI clients.
 
     Google's /v1beta/openai stream may omit `delta.tool_calls[].index` (causing
     strict OpenAI clients such as Open WebUI to silently drop tool calls and
@@ -348,6 +490,12 @@ def process_stream_line_for_gemini(
         return line
 
     changed = False
+
+    usage_summary = normalize_and_extract_gemini_usage(chunk.get("usage"))
+    if usage_summary:
+        stream_state["usage_summary"] = usage_summary
+        if usage_summary["changed"]:
+            changed = True
 
     for choice in chunk.get("choices") or []:
         if not isinstance(choice, dict):
@@ -463,6 +611,27 @@ def prepare_chat_body(body: dict) -> dict:
         return body
 
     prepared = deepcopy(body)
+
+    if prepared.get("stream"):
+        stream_options = prepared.get("stream_options")
+        if stream_options is None:
+            prepared["stream_options"] = {"include_usage": True}
+        elif isinstance(stream_options, dict) and "include_usage" not in stream_options:
+            stream_options["include_usage"] = True
+
+    if GEMINI_INCLUDE_THOUGHTS:
+        raw_effort = prepared.get("reasoning_effort")
+        if convert_reasoning_effort_to_gemini_thinking_config(prepared):
+            thinking_cfg = (
+                prepared.get("extra_body", {})
+                .get("google", {})
+                .get("thinking_config", {})
+            )
+            logger.info(
+                "Converted Gemini reasoning_effort to thinking_config "
+                f"(model={prepared.get('model')}, reasoning_effort={raw_effort}, "
+                f"thinking_config={thinking_cfg})"
+            )
 
     if isinstance(prepared.get("messages"), list):
         prepared["messages"], restored_count, fallback_count = restore_gemini_thought_signatures(
@@ -740,6 +909,16 @@ async def chat_completion(request: Request, authorization: str = Header(None)):
                             "Normalized Gemini stream tool_calls "
                             f"(index={bool(stream_state.get('normalized_index'))}, "
                             f"finish_reason={bool(stream_state.get('normalized_finish_reason'))})"
+                        )
+                    usage_summary = stream_state.get("usage_summary")
+                    if usage_summary:
+                        logger.info(
+                            "Gemini stream usage "
+                            f"(prompt={usage_summary['prompt_tokens']}, "
+                            f"completion={usage_summary['completion_tokens']}, "
+                            f"reasoning={usage_summary['reasoning_tokens']}, "
+                            f"total={usage_summary['total_tokens']}, "
+                            f"inferred={usage_summary['inferred']})"
                         )
                     if not stream_state.get("saw_content") and not stream_state.get("saw_tool_calls"):
                         logger.warning(

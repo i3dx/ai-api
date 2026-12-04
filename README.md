@@ -60,6 +60,8 @@ Gemini 模式下会自动处理 OpenAI 客户端与 Google `/v1beta/openai` 兼�
 - 在流式与非流式响应中自动提取并缓存每个 `tool_call.id` 对应的 `extra_content.google.thought_signature`（进程内 LRU 内存缓存，上限 `4096` 条，服务重启后清空）
 - 当下游客户端在后续轮次丢弃 `extra_content` 时，自动按 `tool_call.id` 从缓存回填真实签名；若缓存未命中（如服务重启前的旧会话），则为该轮首个 `tool_call` 自动补充 `skip_thought_signature_validator` 兜底
 - 自动规范化工具调用响应：为流式响应中缺失 `delta.tool_calls[].index` 的分片补全 `index`（及按需补全 `type: "function"`），并将携带 `tool_calls` 但返回 `finish_reason: "stop"` 的响应修正为 `"tool_calls"`，改善 Open WebUI 等严格客户端的兼容性
+- 当开启 `GEMINI_INCLUDE_THOUGHTS` 时，自动将请求中的 `reasoning_effort`（非 `"none"`）转换为 `extra_body.google.thinking_config`（Gemini 2.5 映射为 `thinking_budget`，其他 Gemini 模型映射为 `thinking_level`，并附带 `include_thoughts: true`），同时移除原 `reasoning_effort` 字段以避免兼容层冲突
+- 流式请求自动补充 `stream_options.include_usage: true`；在流式与非流式响应中，若上游未返回 `completion_tokens_details.reasoning_tokens`，会自动根据 `total_tokens - prompt_tokens - completion_tokens` 推断并回填给下游客户端
 
 ## 环境要求
 
@@ -97,6 +99,7 @@ RPM_COOLDOWN_SECONDS=60.0
 - `ALLOWED_TOKENS`：允许客户端访问本服务的 Bearer Token 列表（JSON 数组格式），必填
 - `BASE_URL`：上游兼容接口地址，必填，末尾**不要带 `/`**（如 OpenAI 为 `https://api.openai.com/v1`，Gemini OpenAI 兼容端点为 `https://generativelanguage.googleapis.com/v1beta/openai`）
 - `BACKEND_MODE`：后端模式，可选，支持 `generic` 或 `gemini`，默认不设置（未设置时按 `model` 是否以 `gemini` 开头自动识别；如需启用自动识别，请删除或注释该项，不要留空值 `BACKEND_MODE=`）
+- `GEMINI_INCLUDE_THOUGHTS`：是否在 Gemini 模式下将 `reasoning_effort` 自动转换为带 `include_thoughts=true` 的 `thinking_config`，布尔值，默认 `False`
 - `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒，默认 `1.0`
 - `KEY_THROTTLE_INTERVAL`：同一个 Key 两次使用之间的最小间隔，单位秒，默认 `6.0`
 - `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 冷却时长，同时作为上游未返回 `Retry-After` 响应头时的默认回退秒数，默认 `60.0`
