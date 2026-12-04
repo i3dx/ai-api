@@ -88,6 +88,7 @@ API_KEYS=["sk-key-1","sk-key-2"]
 ALLOWED_TOKENS=["client-token-1","client-token-2"]
 BASE_URL="https://api.openai.com/v1"
 BACKEND_MODE="generic"
+GEMINI_INCLUDE_THOUGHTS=false
 GLOBAL_THROTTLE_INTERVAL=1.0
 KEY_THROTTLE_INTERVAL=6.0
 RPM_COOLDOWN_SECONDS=60.0
@@ -95,14 +96,14 @@ RPM_COOLDOWN_SECONDS=60.0
 
 配置项说明：
 
-- `API_KEYS`：上游 API Key 列表（JSON 数组格式），必填
-- `ALLOWED_TOKENS`：允许客户端访问本服务的 Bearer Token 列表（JSON 数组格式），必填
-- `BASE_URL`：上游兼容接口地址，必填，末尾**不要带 `/`**（如 OpenAI 为 `https://api.openai.com/v1`，Gemini OpenAI 兼容端点为 `https://generativelanguage.googleapis.com/v1beta/openai`）
-- `BACKEND_MODE`：后端模式，可选，支持 `generic` 或 `gemini`，默认不设置（未设置时按 `model` 是否以 `gemini` 开头自动识别；如需启用自动识别，请删除或注释该项，不要留空值 `BACKEND_MODE=`）
+- `API_KEYS`：上游 API Key 列表（JSON 数组格式，自动去重且不能为空），必填
+- `ALLOWED_TOKENS`：允许客户端访问本服务的 Bearer Token 列表（JSON 数组格式，不能为空），必填
+- `BASE_URL`：上游兼容接口地址，必填，服务会自动去除末尾 `/`（如 OpenAI 为 `https://api.openai.com/v1`，Gemini OpenAI 兼容端点为 `https://generativelanguage.googleapis.com/v1beta/openai`）
+- `BACKEND_MODE`：后端模式，可选，支持 `generic` 或 `gemini`，默认不设置（未设置或留空时按 `model` 是否以 `gemini` 开头自动识别）
 - `GEMINI_INCLUDE_THOUGHTS`：是否在 Gemini 模式下将 `reasoning_effort` 自动转换为带 `include_thoughts=true` 的 `thinking_config`，布尔值，默认 `False`
 - `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒，默认 `1.0`
 - `KEY_THROTTLE_INTERVAL`：同一个 Key 两次使用之间的最小间隔，单位秒，默认 `6.0`
-- `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 冷却时长，同时作为上游未返回 `Retry-After` 响应头时的默认回退秒数，默认 `60.0`
+- `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），同时作为未返回 `Retry-After` 时的回退秒数，默认 `60.0`
 - `ENV_FILE`：可选，用于指定另一个环境文件路径，默认 `.env`
 
 ### 3. 本地运行
@@ -229,8 +230,9 @@ Content-Type: application/json
 
 ## 项目结构
 
-- `main.py`：主应用入口、路由、节流、重试、错误处理与 Gemini 兼容逻辑
-- `app/config.py`：环境变量与配置加载
+- `main.py`：主应用入口、FastAPI 生命周期与连接池、路由、鉴权、节流调度与重试逻辑
+- `app/gemini.py`：Gemini 后端兼容逻辑（思考配置转换、`thought_signature` 缓存恢复、SSE 与用量补全）
+- `app/config.py`：环境变量与配置校验加载
 - `app/__init__.py`：`app` 包初始化文件
 - `.env.example`：环境变量配置示例
 - `Dockerfile`：容器构建配置

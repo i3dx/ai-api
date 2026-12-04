@@ -1,6 +1,24 @@
-from pydantic_settings import BaseSettings
+import math
 import os
 from typing import List, Literal, Optional
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _normalize_non_empty_list(values: List[str], field_name: str) -> List[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        stripped = item.strip()
+        if not stripped or stripped in seen:
+            continue
+        seen.add(stripped)
+        cleaned.append(stripped)
+    if not cleaned:
+        raise ValueError(f"{field_name} must contain at least one non-empty value")
+    return cleaned
+
 
 class Settings(BaseSettings):
     API_KEYS: List[str]
@@ -12,13 +30,49 @@ class Settings(BaseSettings):
     KEY_THROTTLE_INTERVAL: float = 6.0     # 同一 Key 最小使用间隔（秒）
     RPM_COOLDOWN_SECONDS: float = 60.0     # RPM 429 触发后该 key 的冷却时长（秒）
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
-        case_sensitive = True
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
         # 同时从环境变量和.env文件获取配置
-        env_nested_delimiter = "__"
-        extra = "ignore"
+        env_nested_delimiter="__",
+        extra="ignore",
+    )
+
+    @field_validator("API_KEYS")
+    @classmethod
+    def validate_api_keys(cls, value: List[str]) -> List[str]:
+        return _normalize_non_empty_list(value, "API_KEYS")
+
+    @field_validator("ALLOWED_TOKENS")
+    @classmethod
+    def validate_allowed_tokens(cls, value: List[str]) -> List[str]:
+        return _normalize_non_empty_list(value, "ALLOWED_TOKENS")
+
+    @field_validator("BASE_URL")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned:
+            raise ValueError("BASE_URL must not be empty")
+        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            raise ValueError("BASE_URL must start with http:// or https://")
+        return cleaned
+
+    @field_validator("BACKEND_MODE", mode="before")
+    @classmethod
+    def normalize_empty_backend_mode(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("GLOBAL_THROTTLE_INTERVAL", "KEY_THROTTLE_INTERVAL", "RPM_COOLDOWN_SECONDS")
+    @classmethod
+    def validate_non_negative_interval(cls, value: float) -> float:
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("Interval/cooldown seconds must be finite and >= 0")
+        return value
+
 
 # 优先从环境变量获取,如果没有则从.env文件获取
 settings = Settings(_env_file=os.getenv("ENV_FILE", ".env"))
