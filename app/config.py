@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     RPM_COOLDOWN_SECONDS: float = 60.0     # RPM 429 触发后该 key 的冷却时长（秒）
     RPD_COOLDOWN_SECONDS: float = 3600.0   # RPD 429 触发后该 key 的冷却时长（秒）
     MAX_TPM_KEY_RETRIES: int = 2           # TPM/TPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
+    RATE_LIMIT_PER_MODEL: bool = True      # 是否按 (Key, Model) 独立统计限频、冷却与轮询；设为 false 时按整个 Key 合并统计
 
     model_config = SettingsConfigDict(
         env_file=".env",
