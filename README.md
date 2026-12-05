@@ -40,7 +40,11 @@
 
 默认会对以下状态码进行重试：
 
-- `429`（识别为 RPM 频率限制）：标记当前 Key 冷却，并尝试切换下一个 Key 轮询；若为 TPM/Quota 超限或无法分类的 `429`，则立即停止轮询并将结果直接返回给下游
+- `429`：自动区分为以下几类限流：
+  - `RPM`（每分钟/每秒请求频率超限）：标记当前 Key 短冷却（优先参考上游 `Retry-After`，否则使用 `RPM_COOLDOWN_SECONDS`），并自动切换到下一个 Key 轮询
+  - `RPD`（每日请求数超限，如 Gemini `RequestsPerDay`）：标记当前 Key 长冷却（优先参考上游 `Retry-After`，否则使用 `RPD_COOLDOWN_SECONDS`），自动切换到下一个 Key 轮询；若所有 Key 均处于 RPD/TPD 长冷却中，则直接快速返回 `429` 与 `Retry-After`，避免反复探活刷新冷却时间
+  - `TPM` / `TPD`（分钟/每日 Token 累计超限）：标记当前 Key 冷却（TPM 用短冷却、TPD 用长冷却），并在 `MAX_TPM_KEY_RETRIES`（默认 `2` 次）上限内尝试切换跨项目 Key；超过切换上限则停止继续轮询，防止触发未知账号级风控或重复打爆全部 Key
+  - `request_too_large`（单次请求体超过上限，如 `Requested > Limit`）、`quota_exhausted`（账单/硬配额耗尽）或无法分类的 `429`：立即停止轮询，将上游错误透传返回给下游
 - `500`、`502`、`503`、`504` 及上游网络/连接异常：认为属于临时故障，采用递增退避（`1s`、`2s`）最多重试 `2` 次
 - `401`、`403`、`408` 等非临时性客户端/鉴权错误：直接透传返回，不再重试或换 Key
 
@@ -92,6 +96,8 @@ GEMINI_INCLUDE_THOUGHTS=false
 GLOBAL_THROTTLE_INTERVAL=1.0
 KEY_THROTTLE_INTERVAL=6.0
 RPM_COOLDOWN_SECONDS=60.0
+RPD_COOLDOWN_SECONDS=3600.0
+MAX_TPM_KEY_RETRIES=2
 ```
 
 配置项说明：
@@ -103,7 +109,9 @@ RPM_COOLDOWN_SECONDS=60.0
 - `GEMINI_INCLUDE_THOUGHTS`：是否在 Gemini 模式下将 `reasoning_effort` 自动转换为带 `include_thoughts=true` 的 `thinking_config`，布尔值，默认 `False`
 - `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒，默认 `1.0`
 - `KEY_THROTTLE_INTERVAL`：同一个 Key 两次使用之间的最小间隔，单位秒，默认 `6.0`
-- `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），同时作为未返回 `Retry-After` 时的回退秒数，默认 `60.0`
+- `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `60.0`
+- `RPD_COOLDOWN_SECONDS`：触发 RPD/TPD（每日请求或 Token 限制）类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `3600.0`
+- `MAX_TPM_KEY_RETRIES`：触发 TPM/TPD 类型 `429` 时单次请求最多额外切换的 Key 次数（设为 `0` 表示遇到即立即终止），默认 `2`
 - `ENV_FILE`：可选，用于指定另一个环境文件路径，默认 `.env`
 
 ### 3. 本地运行

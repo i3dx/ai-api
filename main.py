@@ -6,6 +6,7 @@ from itertools import cycle
 import json
 import logging
 import math
+import re
 import secrets
 import time
 
@@ -46,6 +47,8 @@ key_lock = asyncio.Lock()
 GLOBAL_THROTTLE_INTERVAL = config.settings.GLOBAL_THROTTLE_INTERVAL
 KEY_THROTTLE_INTERVAL = config.settings.KEY_THROTTLE_INTERVAL
 RPM_COOLDOWN_SECONDS = config.settings.RPM_COOLDOWN_SECONDS
+RPD_COOLDOWN_SECONDS = config.settings.RPD_COOLDOWN_SECONDS
+MAX_TPM_KEY_RETRIES = config.settings.MAX_TPM_KEY_RETRIES
 BASE_URL = config.settings.BASE_URL.rstrip("/")
 BACKEND_MODE = getattr(config.settings, "BACKEND_MODE", None)
 GEMINI_INCLUDE_THOUGHTS = bool(getattr(config.settings, "GEMINI_INCLUDE_THOUGHTS", False))
@@ -188,53 +191,128 @@ key_last_send_time: dict[str, float] = {}
 global_throttle_lock = asyncio.Lock()
 key_throttle_locks: dict[str, asyncio.Lock] = {}
 
-# ===== RPM 冷却状态 =====
+# ===== RPM / RPD / TPM 冷却状态 =====
 key_rpm_cooldown_until: dict[str, float] = {}  # {api_key: cooldown_expire_timestamp}
+key_cooldown_kinds: dict[str, str] = {}       # {api_key: "rpm" | "rpd" | "tpm" | "tpd"}
+LONG_COOLDOWN_KINDS = {"rpd", "tpd"}
+
+_TPD_WORD_RE = re.compile(r"(?<![a-z0-9])tpd(?![a-z0-9])")
+_TPM_WORD_RE = re.compile(r"(?<![a-z0-9])tpm(?![a-z0-9])")
+_RPD_WORD_RE = re.compile(r"(?<![a-z0-9])rpd(?![a-z0-9])")
+_RPM_WORD_RE = re.compile(r"(?<![a-z0-9])(rpm|rps|qps)(?![a-z0-9])")
+_LIMIT_VALUE_RE = re.compile(r"(?<![a-z0-9])limit[:\s=]+(\d[\d,]*)")
+_REQUESTED_VALUE_RE = re.compile(r"(?<![a-z0-9])requested[:\s=]+(\d[\d,]*)")
+
+
+def _is_single_request_oversize(text_lower: str) -> bool:
+    if any(k in text_lower for k in [
+        "request too large",
+        "tokens must be reduced",
+        "reduce your prompt",
+        "maximum context length",
+        "context_length_exceeded",
+        "prompt is too long",
+        "input is too long",
+        "exceeds the maximum number of tokens",
+        "token count exceeds",
+    ]):
+        return True
+
+    limit_match = _LIMIT_VALUE_RE.search(text_lower)
+    req_match = _REQUESTED_VALUE_RE.search(text_lower)
+    if limit_match and req_match:
+        try:
+            limit_val = int(limit_match.group(1).replace(",", ""))
+            req_val = int(req_match.group(1).replace(",", ""))
+            if limit_val > 0 and req_val > limit_val:
+                return True
+        except ValueError:
+            pass
+    return False
 
 
 def classify_429(response_text: str) -> str:
     """
     解析 429 响应体，区分限流类型：
-      'tpm'     - Token / 额度超限（换 key 通常无意义，应立即失败）
-      'rpm'     - 请求频率超限（换 key 可能有效）
-      'unknown' - 无法判断，不继续轮询，直接将结果返回下游
+      'request_too_large' - 单次请求超过模型/速率上限（换 key 无效，立即失败）
+      'quota_exhausted'   - 账单/硬配额耗尽或泛化 quota 错误（换 key 无意义，立即失败）
+      'tpd'               - 每日 Token 用量超限（跨项目 key 可能有效，长冷却 + 有限次换 key）
+      'tpm'               - 每分钟 Token 用量超限（跨项目 key 可能有效，短冷却 + 有限次换 key）
+      'rpd'               - 每日请求数超限（换 key 有效，长冷却）
+      'rpm'               - 每分钟/每秒请求频率超限（换 key 有效，短冷却）
+      'unknown'           - 无法判断，不继续轮询，直接将结果返回下游
     """
     text_lower = response_text.lower()
-    # 1. 明确的 TPM / 账单额度关键词优先判断（避免被泛化的 "quota" / "token" 误判）
-    if any(k in text_lower for k in [
+
+    # 1. 单次请求体本身过大（无论换哪个 Key 都会超限，必须立即终止）
+    if _is_single_request_oversize(text_lower):
+        return "request_too_large"
+
+    # 2. 每日 Token 限流 (TPD) 优先于 TPM，确保给予长冷却
+    if _TPD_WORD_RE.search(text_lower) or any(k in text_lower for k in [
+        "tokens per day",
+        "tokens_per_day",
+        "tokensperday",
+        "daily token",
+    ]):
+        return "tpd"
+
+    # 3. 分钟级 Token 限流 (TPM)，优先于泛化 billing/quota 模板（兼容 Gemini 带计费提示的 TPM 报错）
+    if _TPM_WORD_RE.search(text_lower) or any(k in text_lower for k in [
         "tokens per",
         "tokens_per",
         "tokensper",
-        "tpm",
         "token limit",
         "token quota",
         "input_token",
         "output_token",
-        "tokens must be reduced",
-        "insufficient_quota",
-        "billing",
-        "credit",
+        "input token",
+        "output token",
     ]):
         return "tpm"
-    # 2. RPM / 请求频率关键词（优先于泛化 "quota" / "token"，兼容 Gemini 的 RPM quota 报错）
-    if any(k in text_lower for k in [
+
+    # 4. 每日请求数限制 (RPD) 优先于 RPM 判断
+    if _RPD_WORD_RE.search(text_lower) or any(k in text_lower for k in [
+        "requests per day",
+        "requests_per_day",
+        "requestsperday",
+        "requests per 24",
+        "daily request",
+        "daily limit",
+        "requests today",
+        "per day",
+        "per_day",
+    ]):
+        return "rpd"
+
+    # 5. RPM / 请求频率关键词（兼容 Gemini 的 RPM quota 报错）
+    if _RPM_WORD_RE.search(text_lower) or any(k in text_lower for k in [
         "requests per minute",
         "requests_per_minute",
         "requestsperminute",
         "requests per second",
-        "requests per day",
-        "rpm",
-        "rps",
-        "qps",
+        "requests_per_second",
+        "requestspersecond",
         "rate limit",
         "rate_limit_exceeded",
         "too many requests",
         "free_tier_requests",
     ]):
         return "rpm"
-    # 3. 兜底泛化额度/Token 关键词
-    if any(k in text_lower for k in ["quota", "token"]):
-        return "tpm"
+
+    # 6. 账单 / 硬配额耗尽及兜底泛化额度/Token 关键词
+    if any(k in text_lower for k in [
+        "insufficient_quota",
+        "exceeded your current quota",
+        "billing",
+        "credit",
+        "spending limit",
+        "hard limit",
+        "quota",
+        "token",
+    ]):
+        return "quota_exhausted"
+
     return "unknown"
 
 
@@ -262,21 +340,49 @@ def parse_retry_after_seconds(headers) -> float | None:
     return None
 
 
-def mark_rpm_cooldown(api_key: str, retry_after_seconds: float | None = None):
-    """将 key 标记为 RPM 冷却状态，冷却期间尽量避免再次选用"""
+def mark_key_cooldown(
+    api_key: str,
+    kind: str = "rpm",
+    retry_after_seconds: float | None = None,
+):
+    """将 key 标记为 RPM/RPD/TPM/TPD 冷却状态，冷却期间尽量避免再次选用"""
+    default_cooldown = RPD_COOLDOWN_SECONDS if kind in LONG_COOLDOWN_KINDS else RPM_COOLDOWN_SECONDS
     cooldown = (
         retry_after_seconds
         if retry_after_seconds is not None and retry_after_seconds > 0
-        else RPM_COOLDOWN_SECONDS
+        else default_cooldown
     )
     if cooldown <= 0:
         key_rpm_cooldown_until.pop(api_key, None)
+        key_cooldown_kinds.pop(api_key, None)
         return
-    expire = time.monotonic() + cooldown
-    key_rpm_cooldown_until[api_key] = expire
+
+    now = time.monotonic()
+    new_expire = now + cooldown
+    existing_expire = key_rpm_cooldown_until.get(api_key)
+    existing_kind = key_cooldown_kinds.get(api_key)
+
+    # 若 Key 正处于更长的日级冷却(RPD/TPD)中，不被较短的分钟级冷却覆盖缩短
+    if (
+        existing_expire is not None
+        and existing_expire > now
+        and existing_expire > new_expire
+        and kind not in LONG_COOLDOWN_KINDS
+    ):
+        return
+
+    key_rpm_cooldown_until[api_key] = new_expire
+    if existing_expire is not None and existing_expire > now and existing_kind in LONG_COOLDOWN_KINDS and kind not in LONG_COOLDOWN_KINDS:
+        key_cooldown_kinds[api_key] = existing_kind
+    else:
+        key_cooldown_kinds[api_key] = kind
     logger.info(
-        f"Key {mask_key(api_key)} marked RPM cooldown for {cooldown:.1f}s"
+        f"Key {mask_key(api_key)} marked {kind.upper()} cooldown for {cooldown:.1f}s"
     )
+
+
+def mark_rpm_cooldown(api_key: str, retry_after_seconds: float | None = None):
+    mark_key_cooldown(api_key, kind="rpm", retry_after_seconds=retry_after_seconds)
 
 
 def _min_remaining_cooldown_seconds() -> float:
@@ -353,7 +459,7 @@ async def _pick_next_key(excluded_keys: set[str]) -> str | None:
         return None
     now = time.monotonic()
     async with key_lock:
-        cooled_candidates: list[str] = []
+        cooled_candidates: list[tuple[str, str, float]] = []
         for _ in range(len(API_KEYS)):
             candidate = next(key_cycle)
             if candidate in excluded_keys:
@@ -362,12 +468,17 @@ async def _pick_next_key(excluded_keys: set[str]) -> str | None:
             if expire is None or now >= expire:
                 if expire is not None:
                     key_rpm_cooldown_until.pop(candidate, None)
+                    key_cooldown_kinds.pop(candidate, None)
                 return candidate
-            cooled_candidates.append(candidate)
+            cooled_candidates.append((candidate, key_cooldown_kinds.get(candidate, "rpm"), expire))
 
         if cooled_candidates:
-            # 所有剩余 Key 均处于冷却期时，选择最快恢复的 Key 作为兜底
-            return min(cooled_candidates, key=lambda k: key_rpm_cooldown_until.get(k, 0.0))
+            # 仅对处于短冷却(RPM/TPM)的候选做最快恢复兜底；若所有剩余 Key 均为长冷却(RPD/TPD)，则快速失败
+            short_candidates = [
+                item for item in cooled_candidates if item[1] not in LONG_COOLDOWN_KINDS
+            ]
+            if short_candidates:
+                return min(short_candidates, key=lambda item: item[2])[0]
     return None
 
 
@@ -378,18 +489,31 @@ def _handle_upstream_error_response(
     api_key: str,
     key_issue_tried: set[str],
     transient_attempts: int,
+    tpm_attempts: int,
     is_stream: bool,
-) -> tuple[int, float]:
-    """Decide whether to retry (returning updated transient_attempts and delay) or raise."""
+) -> tuple[int, int, float]:
+    """Decide whether to retry (returning updated transient_attempts, tpm_attempts, and delay) or raise."""
     prefix = "[Stream] " if is_stream else ""
 
     if status_code == 429:
         kind = classify_429(response_text)
         retry_after_header = headers.get("retry-after") if headers else None
         retry_after = retry_after_header or str(RPM_COOLDOWN_SECONDS)
-        if kind == "tpm":
+
+        if kind == "request_too_large":
             logger.warning(
-                f"{prefix}TPM quota exceeded with key {mask_key(api_key)}. "
+                f"{prefix}Single request exceeds token/size limit with key {mask_key(api_key)}; "
+                "stopping key rotation."
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=response_text or "Request exceeds token limit.",
+                headers={"Retry-After": str(retry_after)} if retry_after_header else None,
+            )
+
+        if kind == "quota_exhausted":
+            logger.warning(
+                f"{prefix}Quota/billing exhausted with key {mask_key(api_key)}. "
                 f"Retry-After: {retry_after}s. Stopping key rotation."
             )
             raise HTTPException(
@@ -397,14 +521,46 @@ def _handle_upstream_error_response(
                 detail=response_text or f"Token quota exceeded. Please retry after {retry_after}s.",
                 headers={"Retry-After": str(retry_after)},
             )
-        if kind == "rpm":
-            mark_rpm_cooldown(api_key, parse_retry_after_seconds(headers))
+
+        if kind in {"tpm", "tpd"}:
+            mark_key_cooldown(
+                api_key,
+                kind=kind,
+                retry_after_seconds=parse_retry_after_seconds(headers),
+            )
+            key_issue_tried.add(api_key)
+            next_tpm = tpm_attempts + 1
+            if next_tpm <= MAX_TPM_KEY_RETRIES and len(key_issue_tried) < len(API_KEYS):
+                logger.warning(
+                    f"{prefix}{kind.upper()} limit reached with key {mask_key(api_key)} "
+                    f"(key-switch {next_tpm}/{MAX_TPM_KEY_RETRIES}, "
+                    f"{len(key_issue_tried)}/{len(API_KEYS)} keys tried); rotating to next key."
+                )
+                return transient_attempts, next_tpm, 0.0
+
+            logger.warning(
+                f"{prefix}{kind.upper()} limit persisted with key {mask_key(api_key)} "
+                f"({len(key_issue_tried)}/{len(API_KEYS)} keys tried, "
+                f"max TPM switches={MAX_TPM_KEY_RETRIES}); stopping key rotation."
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=response_text or f"Token quota exceeded. Please retry after {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        if kind in {"rpm", "rpd"}:
+            mark_key_cooldown(
+                api_key,
+                kind=kind,
+                retry_after_seconds=parse_retry_after_seconds(headers),
+            )
             key_issue_tried.add(api_key)
             logger.warning(
-                f"{prefix}RPM rate limited (type={kind}) with key {mask_key(api_key)} "
+                f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
                 f"({len(key_issue_tried)}/{len(API_KEYS)} keys tried)."
             )
-            return transient_attempts, 0.0
+            return transient_attempts, tpm_attempts, 0.0
 
         logger.warning(
             f"{prefix}Unclassified 429 with key {mask_key(api_key)}; "
@@ -424,7 +580,7 @@ def _handle_upstream_error_response(
                 f"{prefix}HTTP {status_code} (transient, retry {next_transient}/{MAX_TRANSIENT_RETRIES}) "
                 f"with key {mask_key(api_key)}: {response_text[:200]}"
             )
-            return next_transient, delay
+            return next_transient, tpm_attempts, delay
 
         logger.error(
             f"{prefix}HTTP {status_code} persisted after {MAX_TRANSIENT_RETRIES} retries "
@@ -456,6 +612,7 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
     """非流式请求：透传 body 到上游 API，自动轮询 Key 并重试"""
     key_issue_tried: set[str] = set()
     transient_attempts = 0
+    tpm_attempts = 0
     attempt = 0
 
     while (api_key := await _pick_next_key(key_issue_tried)) is not None:
@@ -487,13 +644,14 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
                         detail="Invalid JSON response received from upstream.",
                     )
 
-            transient_attempts, delay = _handle_upstream_error_response(
+            transient_attempts, tpm_attempts, delay = _handle_upstream_error_response(
                 response.status_code,
                 response.text,
                 response.headers,
                 api_key,
                 key_issue_tried,
                 transient_attempts,
+                tpm_attempts,
                 is_stream=False,
             )
             if delay > 0:
@@ -525,6 +683,7 @@ async def call_streaming_with_retry(path: str, body: dict):
     """流式请求：透传 body 到上游 API，返回 (response, client, owns_client, api_key)"""
     key_issue_tried: set[str] = set()
     transient_attempts = 0
+    tpm_attempts = 0
     attempt = 0
 
     while (api_key := await _pick_next_key(key_issue_tried)) is not None:
@@ -561,13 +720,14 @@ async def call_streaming_with_retry(path: str, body: dict):
                 await client.aclose()
                 owns_client = False
 
-            transient_attempts, delay = _handle_upstream_error_response(
+            transient_attempts, tpm_attempts, delay = _handle_upstream_error_response(
                 status_code,
                 error_body.decode(errors="replace"),
                 resp_headers,
                 api_key,
                 key_issue_tried,
                 transient_attempts,
+                tpm_attempts,
                 is_stream=True,
             )
             if delay > 0:

@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     GLOBAL_THROTTLE_INTERVAL: float = 1.0  # 全局最小发送间隔（秒）
     KEY_THROTTLE_INTERVAL: float = 6.0     # 同一 Key 最小使用间隔（秒）
     RPM_COOLDOWN_SECONDS: float = 60.0     # RPM 429 触发后该 key 的冷却时长（秒）
+    RPD_COOLDOWN_SECONDS: float = 3600.0   # RPD 429 触发后该 key 的冷却时长（秒）
+    MAX_TPM_KEY_RETRIES: int = 2           # TPM/TPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -66,11 +68,24 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("GLOBAL_THROTTLE_INTERVAL", "KEY_THROTTLE_INTERVAL", "RPM_COOLDOWN_SECONDS")
+    @field_validator(
+        "GLOBAL_THROTTLE_INTERVAL",
+        "KEY_THROTTLE_INTERVAL",
+        "RPM_COOLDOWN_SECONDS",
+        "RPD_COOLDOWN_SECONDS",
+    )
     @classmethod
     def validate_non_negative_interval(cls, value: float) -> float:
         if not math.isfinite(value) or value < 0:
             raise ValueError("Interval/cooldown seconds must be finite and >= 0")
+        return value
+
+
+    @field_validator("MAX_TPM_KEY_RETRIES")
+    @classmethod
+    def validate_non_negative_retries(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("MAX_TPM_KEY_RETRIES must be >= 0")
         return value
 
 
