@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -42,7 +43,9 @@ logger = logging.getLogger(__name__)
 # ===== API Key 与全局配置 =====
 API_KEYS = config.settings.API_KEYS
 ALLOWED_TOKENS = config.settings.ALLOWED_TOKENS
-key_cycle = cycle(API_KEYS)
+DEFAULT_MODEL_SCOPE = "__default__"
+MAX_MODEL_SCOPES = 1024
+model_key_cycles: OrderedDict[str, tuple[tuple[str, ...], object]] = OrderedDict()
 key_lock = asyncio.Lock()
 GLOBAL_THROTTLE_INTERVAL = config.settings.GLOBAL_THROTTLE_INTERVAL
 KEY_THROTTLE_INTERVAL = config.settings.KEY_THROTTLE_INTERVAL
@@ -185,16 +188,64 @@ async def openai_http_exception_handler(request: Request, exc: HTTPException):
     )
 
 
-# ===== 节流状态（基于单调时钟） =====
+# ===== 节流状态（基于单调时钟，按 (api_key, model) 独立统计） =====
 global_last_send_time: float | None = None
-key_last_send_time: dict[str, float] = {}
+key_last_send_time: dict[tuple[str, str], float] = {}
 global_throttle_lock = asyncio.Lock()
-key_throttle_locks: dict[str, asyncio.Lock] = {}
+key_throttle_locks: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
 
-# ===== RPM / RPD / TPM 冷却状态 =====
-key_rpm_cooldown_until: dict[str, float] = {}  # {api_key: cooldown_expire_timestamp}
-key_cooldown_kinds: dict[str, str] = {}       # {api_key: "rpm" | "rpd" | "tpm" | "tpd"}
+# ===== RPM / RPD / TPM 冷却状态（按 (api_key, model) 独立统计） =====
+key_rpm_cooldown_until: dict[tuple[str, str], float] = {}  # {(api_key, model): cooldown_expire_timestamp}
+key_cooldown_kinds: dict[tuple[str, str], str] = {}       # {(api_key, model): "rpm" | "rpd" | "tpm" | "tpd"}
 LONG_COOLDOWN_KINDS = {"rpd", "tpd"}
+
+
+def _normalize_scope_model(model: str | None) -> str:
+    if not isinstance(model, str):
+        return DEFAULT_MODEL_SCOPE
+    cleaned = model.strip().lower()
+    return cleaned or DEFAULT_MODEL_SCOPE
+
+
+def normalize_model_name(body: dict | None) -> str:
+    if not isinstance(body, dict):
+        return DEFAULT_MODEL_SCOPE
+    return _normalize_scope_model(body.get("model"))
+
+
+def _get_model_key_cycle(model: str):
+    keys_snapshot = tuple(API_KEYS)
+    entry = model_key_cycles.get(model)
+    if entry is not None and entry[0] == keys_snapshot:
+        model_key_cycles.move_to_end(model)
+        return entry[1]
+    it = cycle(keys_snapshot)
+    model_key_cycles[model] = (keys_snapshot, it)
+    model_key_cycles.move_to_end(model)
+    while len(model_key_cycles) > MAX_MODEL_SCOPES:
+        model_key_cycles.popitem(last=False)
+    return it
+
+
+def _get_throttle_lock(scope: tuple[str, str]) -> asyncio.Lock:
+    lock = key_throttle_locks.get(scope)
+    if lock is not None:
+        key_throttle_locks.move_to_end(scope)
+        return lock
+    lock = asyncio.Lock()
+    key_throttle_locks[scope] = lock
+    max_entries = max(MAX_MODEL_SCOPES, len(API_KEYS) * MAX_MODEL_SCOPES)
+    if len(key_throttle_locks) > max_entries:
+        for oldest_scope in list(key_throttle_locks.keys()):
+            if oldest_scope == scope:
+                continue
+            oldest_lock = key_throttle_locks[oldest_scope]
+            if not oldest_lock.locked():
+                key_throttle_locks.pop(oldest_scope, None)
+                key_last_send_time.pop(oldest_scope, None)
+                if len(key_throttle_locks) <= max_entries:
+                    break
+    return lock
 
 _TPD_WORD_RE = re.compile(r"(?<![a-z0-9])tpd(?![a-z0-9])")
 _TPM_WORD_RE = re.compile(r"(?<![a-z0-9])tpm(?![a-z0-9])")
@@ -344,8 +395,11 @@ def mark_key_cooldown(
     api_key: str,
     kind: str = "rpm",
     retry_after_seconds: float | None = None,
+    model: str = DEFAULT_MODEL_SCOPE,
 ):
-    """将 key 标记为 RPM/RPD/TPM/TPD 冷却状态，冷却期间尽量避免再次选用"""
+    """将 (api_key, model) 标记为 RPM/RPD/TPM/TPD 冷却状态，冷却期间尽量避免再次选用"""
+    norm_model = _normalize_scope_model(model)
+    scope = (api_key, norm_model)
     default_cooldown = RPD_COOLDOWN_SECONDS if kind in LONG_COOLDOWN_KINDS else RPM_COOLDOWN_SECONDS
     cooldown = (
         retry_after_seconds
@@ -353,16 +407,16 @@ def mark_key_cooldown(
         else default_cooldown
     )
     if cooldown <= 0:
-        key_rpm_cooldown_until.pop(api_key, None)
-        key_cooldown_kinds.pop(api_key, None)
+        key_rpm_cooldown_until.pop(scope, None)
+        key_cooldown_kinds.pop(scope, None)
         return
 
     now = time.monotonic()
     new_expire = now + cooldown
-    existing_expire = key_rpm_cooldown_until.get(api_key)
-    existing_kind = key_cooldown_kinds.get(api_key)
+    existing_expire = key_rpm_cooldown_until.get(scope)
+    existing_kind = key_cooldown_kinds.get(scope)
 
-    # 若 Key 正处于更长的日级冷却(RPD/TPD)中，不被较短的分钟级冷却覆盖缩短
+    # 若 (Key, Model) 正处于更长的日级冷却(RPD/TPD)中，不被较短的分钟级冷却覆盖缩短
     if (
         existing_expire is not None
         and existing_expire > now
@@ -371,26 +425,43 @@ def mark_key_cooldown(
     ):
         return
 
-    key_rpm_cooldown_until[api_key] = new_expire
+    key_rpm_cooldown_until[scope] = new_expire
     if existing_expire is not None and existing_expire > now and existing_kind in LONG_COOLDOWN_KINDS and kind not in LONG_COOLDOWN_KINDS:
-        key_cooldown_kinds[api_key] = existing_kind
+        key_cooldown_kinds[scope] = existing_kind
     else:
-        key_cooldown_kinds[api_key] = kind
+        key_cooldown_kinds[scope] = kind
+
+    max_entries = max(MAX_MODEL_SCOPES, len(API_KEYS) * MAX_MODEL_SCOPES)
+    if len(key_rpm_cooldown_until) > max_entries:
+        expired_scopes = [s for s, exp in key_rpm_cooldown_until.items() if exp <= now]
+        for s in expired_scopes:
+            key_rpm_cooldown_until.pop(s, None)
+            key_cooldown_kinds.pop(s, None)
+        while len(key_rpm_cooldown_until) > max_entries:
+            oldest_scope = min(key_rpm_cooldown_until, key=lambda s: key_rpm_cooldown_until[s])
+            key_rpm_cooldown_until.pop(oldest_scope, None)
+            key_cooldown_kinds.pop(oldest_scope, None)
+
     logger.info(
-        f"Key {mask_key(api_key)} marked {kind.upper()} cooldown for {cooldown:.1f}s"
+        f"Key {mask_key(api_key)} (model={norm_model}) marked {kind.upper()} cooldown for {cooldown:.1f}s"
     )
 
 
-def mark_rpm_cooldown(api_key: str, retry_after_seconds: float | None = None):
-    mark_key_cooldown(api_key, kind="rpm", retry_after_seconds=retry_after_seconds)
+def mark_rpm_cooldown(
+    api_key: str,
+    retry_after_seconds: float | None = None,
+    model: str = DEFAULT_MODEL_SCOPE,
+):
+    mark_key_cooldown(api_key, kind="rpm", retry_after_seconds=retry_after_seconds, model=model)
 
 
-def _min_remaining_cooldown_seconds() -> float:
+def _min_remaining_cooldown_seconds(model: str = DEFAULT_MODEL_SCOPE) -> float:
     if not API_KEYS:
         return 0.0
+    norm_model = _normalize_scope_model(model)
     now = time.monotonic()
     return min(
-        max(0.0, key_rpm_cooldown_until.get(key, 0.0) - now)
+        max(0.0, key_rpm_cooldown_until.get((key, norm_model), 0.0) - now)
         for key in API_KEYS
     )
 
@@ -421,19 +492,21 @@ async def parse_json_object_body(request: Request) -> dict:
     return body
 
 
-# ===== 统一节流（单 Key 独立等待 + 全局锁内预约发送槽位） =====
-async def enforce_throttle(api_key: str):
-    """在请求发送前执行节流：单 Key 冷却不阻塞其他 Key，全局仅在锁内预约槽位"""
+# ===== 统一节流（单 (Key, Model) 独立等待 + 全局锁内预约发送槽位） =====
+async def enforce_throttle(api_key: str, model: str = DEFAULT_MODEL_SCOPE):
+    """在请求发送前执行节流：单 (Key, Model) 冷却不阻塞其他 Key 或其他模型，全局仅在锁内预约槽位"""
     global global_last_send_time
 
-    key_lock_item = key_throttle_locks.setdefault(api_key, asyncio.Lock())
+    norm_model = _normalize_scope_model(model)
+    scope = (api_key, norm_model)
+    key_lock_item = _get_throttle_lock(scope)
     async with key_lock_item:
-        if KEY_THROTTLE_INTERVAL > 0 and api_key in key_last_send_time:
+        if KEY_THROTTLE_INTERVAL > 0 and scope in key_last_send_time:
             now = time.monotonic()
-            key_wait = (key_last_send_time[api_key] + KEY_THROTTLE_INTERVAL) - now
+            key_wait = (key_last_send_time[scope] + KEY_THROTTLE_INTERVAL) - now
             if key_wait > 0:
                 logger.info(
-                    f"Key throttle: waiting {key_wait:.2f}s for key {mask_key(api_key)}"
+                    f"Key throttle: waiting {key_wait:.2f}s for key {mask_key(api_key)} (model={norm_model})"
                 )
                 await asyncio.sleep(key_wait)
 
@@ -447,30 +520,36 @@ async def enforce_throttle(api_key: str):
 
         if global_wait > 0:
             logger.info(
-                f"Global throttle: waiting {global_wait:.2f}s before request with key {mask_key(api_key)}"
+                f"Global throttle: waiting {global_wait:.2f}s before request with key {mask_key(api_key)} (model={norm_model})"
             )
             await asyncio.sleep(global_wait)
 
-        key_last_send_time[api_key] = time.monotonic()
+        key_last_send_time[scope] = time.monotonic()
 
 
-async def _pick_next_key(excluded_keys: set[str]) -> str | None:
+async def _pick_next_key(
+    excluded_keys: set[str],
+    model: str = DEFAULT_MODEL_SCOPE,
+) -> str | None:
     if len(excluded_keys) >= len(API_KEYS):
         return None
+    norm_model = _normalize_scope_model(model)
     now = time.monotonic()
     async with key_lock:
+        cycle_iter = _get_model_key_cycle(norm_model)
         cooled_candidates: list[tuple[str, str, float]] = []
         for _ in range(len(API_KEYS)):
-            candidate = next(key_cycle)
+            candidate = next(cycle_iter)
             if candidate in excluded_keys:
                 continue
-            expire = key_rpm_cooldown_until.get(candidate)
+            scope = (candidate, norm_model)
+            expire = key_rpm_cooldown_until.get(scope)
             if expire is None or now >= expire:
                 if expire is not None:
-                    key_rpm_cooldown_until.pop(candidate, None)
-                    key_cooldown_kinds.pop(candidate, None)
+                    key_rpm_cooldown_until.pop(scope, None)
+                    key_cooldown_kinds.pop(scope, None)
                 return candidate
-            cooled_candidates.append((candidate, key_cooldown_kinds.get(candidate, "rpm"), expire))
+            cooled_candidates.append((candidate, key_cooldown_kinds.get(scope, "rpm"), expire))
 
         if cooled_candidates:
             # 仅对处于短冷却(RPM/TPM)的候选做最快恢复兜底；若所有剩余 Key 均为长冷却(RPD/TPD)，则快速失败
@@ -491,9 +570,11 @@ def _handle_upstream_error_response(
     transient_attempts: int,
     tpm_attempts: int,
     is_stream: bool,
+    model: str = DEFAULT_MODEL_SCOPE,
 ) -> tuple[int, int, float]:
     """Decide whether to retry (returning updated transient_attempts, tpm_attempts, and delay) or raise."""
     prefix = "[Stream] " if is_stream else ""
+    norm_model = _normalize_scope_model(model)
 
     if status_code == 429:
         kind = classify_429(response_text)
@@ -502,8 +583,8 @@ def _handle_upstream_error_response(
 
         if kind == "request_too_large":
             logger.warning(
-                f"{prefix}Single request exceeds token/size limit with key {mask_key(api_key)}; "
-                "stopping key rotation."
+                f"{prefix}Single request exceeds token/size limit with key {mask_key(api_key)} "
+                f"(model={norm_model}); stopping key rotation."
             )
             raise HTTPException(
                 status_code=429,
@@ -513,7 +594,7 @@ def _handle_upstream_error_response(
 
         if kind == "quota_exhausted":
             logger.warning(
-                f"{prefix}Quota/billing exhausted with key {mask_key(api_key)}. "
+                f"{prefix}Quota/billing exhausted with key {mask_key(api_key)} (model={norm_model}). "
                 f"Retry-After: {retry_after}s. Stopping key rotation."
             )
             raise HTTPException(
@@ -527,20 +608,21 @@ def _handle_upstream_error_response(
                 api_key,
                 kind=kind,
                 retry_after_seconds=parse_retry_after_seconds(headers),
+                model=norm_model,
             )
             key_issue_tried.add(api_key)
             next_tpm = tpm_attempts + 1
             if next_tpm <= MAX_TPM_KEY_RETRIES and len(key_issue_tried) < len(API_KEYS):
                 logger.warning(
                     f"{prefix}{kind.upper()} limit reached with key {mask_key(api_key)} "
-                    f"(key-switch {next_tpm}/{MAX_TPM_KEY_RETRIES}, "
+                    f"(model={norm_model}, key-switch {next_tpm}/{MAX_TPM_KEY_RETRIES}, "
                     f"{len(key_issue_tried)}/{len(API_KEYS)} keys tried); rotating to next key."
                 )
                 return transient_attempts, next_tpm, 0.0
 
             logger.warning(
                 f"{prefix}{kind.upper()} limit persisted with key {mask_key(api_key)} "
-                f"({len(key_issue_tried)}/{len(API_KEYS)} keys tried, "
+                f"(model={norm_model}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried, "
                 f"max TPM switches={MAX_TPM_KEY_RETRIES}); stopping key rotation."
             )
             raise HTTPException(
@@ -554,16 +636,17 @@ def _handle_upstream_error_response(
                 api_key,
                 kind=kind,
                 retry_after_seconds=parse_retry_after_seconds(headers),
+                model=norm_model,
             )
             key_issue_tried.add(api_key)
             logger.warning(
                 f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
-                f"({len(key_issue_tried)}/{len(API_KEYS)} keys tried)."
+                f"(model={norm_model}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried)."
             )
             return transient_attempts, tpm_attempts, 0.0
 
         logger.warning(
-            f"{prefix}Unclassified 429 with key {mask_key(api_key)}; "
+            f"{prefix}Unclassified 429 with key {mask_key(api_key)} (model={norm_model}); "
             "returning upstream response without retrying."
         )
         raise HTTPException(
@@ -595,14 +678,16 @@ def _handle_upstream_error_response(
     raise HTTPException(status_code=status_code, detail=response_text)
 
 
-def _raise_all_keys_exhausted(is_stream: bool) -> None:
-    min_remaining = _min_remaining_cooldown_seconds()
+def _raise_all_keys_exhausted(is_stream: bool, model: str = DEFAULT_MODEL_SCOPE) -> None:
+    norm_model = _normalize_scope_model(model)
+    min_remaining = _min_remaining_cooldown_seconds(model=norm_model)
     headers = {"Retry-After": str(math.ceil(min_remaining))} if min_remaining > 0 else None
     suffix = " for streaming" if is_stream else ""
-    logger.error(f"All {len(API_KEYS)} API keys exhausted{suffix}.")
+    model_info = f" for model '{norm_model}'" if norm_model != DEFAULT_MODEL_SCOPE else ""
+    logger.error(f"All {len(API_KEYS)} API keys exhausted{suffix}{model_info}.")
     raise HTTPException(
         status_code=429,
-        detail=f"All {len(API_KEYS)} API keys are rate limited. Please try again later.",
+        detail=f"All {len(API_KEYS)} API keys are rate limited{model_info}. Please try again later.",
         headers=headers,
     )
 
@@ -610,18 +695,19 @@ def _raise_all_keys_exhausted(is_stream: bool) -> None:
 # ===== 非流式请求的重试处理 =====
 async def call_with_retry(path: str, body: dict | None = None, method: str = "POST"):
     """非流式请求：透传 body 到上游 API，自动轮询 Key 并重试"""
+    model = normalize_model_name(body)
     key_issue_tried: set[str] = set()
     transient_attempts = 0
     tpm_attempts = 0
     attempt = 0
 
-    while (api_key := await _pick_next_key(key_issue_tried)) is not None:
+    while (api_key := await _pick_next_key(key_issue_tried, model=model)) is not None:
         attempt += 1
-        logger.info(f"Using API key (attempt {attempt}): {mask_key(api_key)}")
+        logger.info(f"Using API key (attempt {attempt}, model={model}): {mask_key(api_key)}")
         client, owns_client = get_http_client()
 
         try:
-            await enforce_throttle(api_key)
+            await enforce_throttle(api_key, model=model)
 
             url = f"{BASE_URL}{path}"
             headers = {
@@ -634,7 +720,7 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
                 response = await client.post(url, json=body, headers=headers)
 
             if response.status_code == 200:
-                logger.info(f"Request successful with key {mask_key(api_key)}")
+                logger.info(f"Request successful with key {mask_key(api_key)} (model={model})")
                 try:
                     return response.json()
                 except ValueError as exc:
@@ -653,6 +739,7 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
                 transient_attempts,
                 tpm_attempts,
                 is_stream=False,
+                model=model,
             )
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -675,25 +762,26 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
             if owns_client:
                 await client.aclose()
 
-    _raise_all_keys_exhausted(is_stream=False)
+    _raise_all_keys_exhausted(is_stream=False, model=model)
 
 
 # ===== 流式请求的重试处理 =====
 async def call_streaming_with_retry(path: str, body: dict):
     """流式请求：透传 body 到上游 API，返回 (response, client, owns_client, api_key)"""
+    model = normalize_model_name(body)
     key_issue_tried: set[str] = set()
     transient_attempts = 0
     tpm_attempts = 0
     attempt = 0
 
-    while (api_key := await _pick_next_key(key_issue_tried)) is not None:
+    while (api_key := await _pick_next_key(key_issue_tried, model=model)) is not None:
         attempt += 1
-        logger.info(f"Using API key (stream, attempt {attempt}): {mask_key(api_key)}")
+        logger.info(f"Using API key (stream, attempt {attempt}, model={model}): {mask_key(api_key)}")
         client, owns_client = get_http_client()
         response = None
 
         try:
-            await enforce_throttle(api_key)
+            await enforce_throttle(api_key, model=model)
 
             url = f"{BASE_URL}{path}"
             request = client.build_request(
@@ -708,7 +796,7 @@ async def call_streaming_with_retry(path: str, body: dict):
             response = await client.send(request, stream=True)
 
             if response.status_code == 200:
-                logger.info(f"Streaming request successful with key {mask_key(api_key)}")
+                logger.info(f"Streaming request successful with key {mask_key(api_key)} (model={model})")
                 return response, client, owns_client, api_key
 
             status_code = response.status_code
@@ -729,6 +817,7 @@ async def call_streaming_with_retry(path: str, body: dict):
                 transient_attempts,
                 tpm_attempts,
                 is_stream=True,
+                model=model,
             )
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -766,7 +855,7 @@ async def call_streaming_with_retry(path: str, body: dict):
                 raise HTTPException(status_code=502, detail=f"Upstream streaming request failed: {str(e)}")
             await asyncio.sleep(TRANSIENT_RETRY_DELAY * transient_attempts)
 
-    _raise_all_keys_exhausted(is_stream=True)
+    _raise_all_keys_exhausted(is_stream=True, model=model)
 
 
 # ===== 模型列表 =====
