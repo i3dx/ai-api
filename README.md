@@ -1,4 +1,4 @@
-# AI API
+# AI-API
 
 一个基于 FastAPI 的 OpenAI 兼容代理服务。
 
@@ -48,7 +48,7 @@
 - `500`、`502`、`503`、`504` 及上游网络/连接异常：认为属于临时故障，采用递增退避（`1s`、`2s`）最多重试 `2` 次
 - `401`、`403`、`408` 等非临时性客户端/鉴权错误：直接透传返回，不再重试或换 Key
 
-上游请求默认超时配置为：连接 `15s`、读取 `180s`、写入 `30s`、连接池 `15s`；若发生读取超时，服务会直接返回 `504`。
+上游请求默认超时配置为：连接 `15s`、读取 `300s`（可通过 `UPSTREAM_READ_TIMEOUT` 调整）、写入 `30s`、连接池 `15s`；若发生读取超时，服务会直接返回 `504`。
 
 ## 兼容后端
 
@@ -101,6 +101,7 @@ RPM_COOLDOWN_SECONDS=60.0
 RPD_COOLDOWN_SECONDS=3600.0
 MAX_TPM_KEY_RETRIES=2
 RATE_LIMIT_PER_MODEL=true
+UPSTREAM_READ_TIMEOUT=300.0
 ```
 
 配置项说明：
@@ -116,6 +117,7 @@ RATE_LIMIT_PER_MODEL=true
 - `RPD_COOLDOWN_SECONDS`：触发 RPD/TPD（每日请求或 Token 限制）类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `3600.0`
 - `MAX_TPM_KEY_RETRIES`：触发 TPM/TPD 类型 `429` 时单次请求最多额外切换的 Key 次数（设为 `0` 表示遇到即立即终止），默认 `2`
 - `RATE_LIMIT_PER_MODEL`：是否按 `(Key, Model)` 独立统计限流、冷却、单 Key 节流与轮询游标，布尔值，默认 `True`；对于按整个账号或免费模型池合并计算配额的供应商（如部分聚合/免费模型接口），请设为 `false`
+- `UPSTREAM_READ_TIMEOUT`：上游请求读取超时时长（涵盖首包等待与流式相邻分片间隔），单位秒，必须大于 `0`，默认 `300.0`
 - `ENV_FILE`：可选，用于指定另一个环境文件路径，默认 `.env`
 
 ### 3. 本地运行

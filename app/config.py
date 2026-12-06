@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     RPD_COOLDOWN_SECONDS: float = 3600.0   # RPD 429 触发后该 key 的冷却时长（秒）
     MAX_TPM_KEY_RETRIES: int = 2           # TPM/TPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
     RATE_LIMIT_PER_MODEL: bool = True      # 是否按 (Key, Model) 独立统计限频、冷却与轮询；设为 false 时按整个 Key 合并统计
+    UPSTREAM_READ_TIMEOUT: float = 300.0   # 上游读取超时时长（秒）
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -87,6 +88,13 @@ class Settings(BaseSettings):
     def validate_non_negative_retries(cls, value: int) -> int:
         if value < 0:
             raise ValueError("MAX_TPM_KEY_RETRIES must be >= 0")
+        return value
+
+    @field_validator("UPSTREAM_READ_TIMEOUT")
+    @classmethod
+    def validate_positive_timeout(cls, value: float) -> float:
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("UPSTREAM_READ_TIMEOUT must be finite and > 0")
         return value
 
 

@@ -56,6 +56,7 @@ RATE_LIMIT_PER_MODEL = bool(getattr(config.settings, "RATE_LIMIT_PER_MODEL", Tru
 BASE_URL = config.settings.BASE_URL.rstrip("/")
 BACKEND_MODE = getattr(config.settings, "BACKEND_MODE", None)
 GEMINI_INCLUDE_THOUGHTS = bool(getattr(config.settings, "GEMINI_INCLUDE_THOUGHTS", False))
+UPSTREAM_READ_TIMEOUT = float(getattr(config.settings, "UPSTREAM_READ_TIMEOUT", 300.0))
 
 if not BASE_URL:
     raise RuntimeError("BASE_URL is required")
@@ -66,7 +67,12 @@ if not API_KEYS:
 RETRY_TRANSIENT = {500, 502, 503, 504}  # 上游临时性故障，有限次重试
 MAX_TRANSIENT_RETRIES = 2
 TRANSIENT_RETRY_DELAY = 1.0
-UPSTREAM_TIMEOUT = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
+UPSTREAM_TIMEOUT = httpx.Timeout(
+    connect=15.0,
+    read=UPSTREAM_READ_TIMEOUT,
+    write=30.0,
+    pool=15.0,
+)
 UPSTREAM_LIMITS = httpx.Limits(
     max_connections=100,
     max_keepalive_connections=20,
@@ -787,8 +793,11 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
             raise
 
         except httpx.ReadTimeout as e:
-            logger.error(f"Upstream read timeout with key {mask_key(api_key)}: {str(e)}")
-            raise HTTPException(status_code=504, detail=f"Upstream request timed out: {str(e)}")
+            timeout_detail = str(e) or f"read timeout after {UPSTREAM_READ_TIMEOUT:g}s"
+            logger.error(
+                f"Upstream read timeout ({UPSTREAM_READ_TIMEOUT:g}s) with key {mask_key(api_key)}: {timeout_detail}"
+            )
+            raise HTTPException(status_code=504, detail=f"Upstream request timed out: {timeout_detail}")
 
         except Exception as e:
             transient_attempts += 1
@@ -874,8 +883,11 @@ async def call_streaming_with_retry(path: str, body: dict):
                 await response.aclose()
             if owns_client:
                 await client.aclose()
-            logger.error(f"[Stream] Upstream read timeout with key {mask_key(api_key)}: {str(e)}")
-            raise HTTPException(status_code=504, detail=f"Upstream streaming request timed out: {str(e)}")
+            timeout_detail = str(e) or f"read timeout after {UPSTREAM_READ_TIMEOUT:g}s"
+            logger.error(
+                f"[Stream] Upstream read timeout ({UPSTREAM_READ_TIMEOUT:g}s) with key {mask_key(api_key)}: {timeout_detail}"
+            )
+            raise HTTPException(status_code=504, detail=f"Upstream streaming request timed out: {timeout_detail}")
 
         except asyncio.CancelledError:
             if response is not None:
@@ -957,11 +969,16 @@ async def chat_completion(request: Request, _: str = Depends(verify_authorizatio
                 logger.info(f"Streaming client disconnected with key {mask_key(used_api_key)}")
                 raise
             except Exception as e:
-                logger.error(f"Error during streaming: {str(e)}")
+                err_detail = str(e) or (
+                    f"read timeout after {UPSTREAM_READ_TIMEOUT:g}s"
+                    if isinstance(e, httpx.ReadTimeout)
+                    else type(e).__name__
+                )
+                logger.error(f"Error during streaming: {err_detail}")
                 if event_lines:
                     yield "\n".join(event_lines) + "\n\n"
                     event_lines.clear()
-                err_payload = build_openai_error_payload(502, f"Streaming interrupted: {str(e)}")
+                err_payload = build_openai_error_payload(502, f"Streaming interrupted: {err_detail}")
                 yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
             finally:
                 try:
