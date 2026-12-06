@@ -74,6 +74,8 @@ Gemini 模式下会自动处理 OpenAI 客户端与 Google `/v1beta/openai` 兼�
 
 ## 安装与启动
 
+> 如果你只需要直接部署运行，无需克隆仓库或安装 Python 依赖，可直接参考下方的 [Docker 部署](#docker-部署) 拉取预构建镜像。
+
 ### 1. 安装依赖
 
 ```bash
@@ -158,13 +160,22 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## Docker 部署
 
-### 构建镜像
+项目已通过 GitHub Actions 自动构建并发布公开多架构镜像（支持 `linux/amd64`、`linux/arm64`）至 GitHub Container Registry：
+
+- `ghcr.io/i3dx/ai-api:latest`（每次推送至 `main` / `master` 分支自动更新）
+- `ghcr.io/i3dx/ai-api:<version>`（在 GitHub Actions 手动触发并填写版本号时额外生成，例如 `v1.0.0`）
+
+### 使用预构建镜像（推荐）
+
+#### 1. 拉取镜像
 
 ```bash
-docker build -t ai-api .
+docker pull ghcr.io/i3dx/ai-api:latest
 ```
 
-### 启动容器
+#### 2. 启动容器
+
+参照上方的[配置环境变量](#2-配置环境变量)准备好 `.env` 文件后运行：
 
 ```bash
 docker run -d \
@@ -172,10 +183,36 @@ docker run -d \
   --restart unless-stopped \
   -p 8000:8000 \
   --env-file .env \
-  ai-api
+  ghcr.io/i3dx/ai-api:latest
 ```
 
-如果你不使用 `.env` 文件，也可以直接通过 `-e` 传入环境变量。
+如果你不想使用 `.env` 文件，也可以直接通过 `-e` 传入环境变量，例如：
+
+```bash
+docker run -d \
+  --name ai-api \
+  --restart unless-stopped \
+  -p 8000:8000 \
+  -e API_KEYS='["sk-key-1","sk-key-2"]' \
+  -e ALLOWED_TOKENS='["client-token-1"]' \
+  -e BASE_URL="https://api.openai.com/v1" \
+  ghcr.io/i3dx/ai-api:latest
+```
+
+### 本地自行构建（可选）
+
+如果你修改了源码并需要本地重新打包：
+
+```bash
+docker build -t ai-api .
+
+docker run -d \
+  --name ai-api \
+  --restart unless-stopped \
+  -p 8000:8000 \
+  --env-file .env \
+  ai-api
+```
 
 当前依赖在 `requirements.txt` 中使用了版本区间约束，目的是降低上游大版本升级带来的兼容性风险。
 
@@ -246,6 +283,8 @@ Content-Type: application/json
 - `app/__init__.py`：`app` 包初始化文件
 - `.env.example`：环境变量配置示例
 - `Dockerfile`：容器构建配置
+- `.dockerignore`：Docker 构建忽略规则，排除本地测试、缓存、环境配置等无关文件
+- `.github/workflows/docker-publish.yml`：GitHub Actions 多架构 Docker 镜像自动构建与推送工作流
 - `requirements.txt`：Python 依赖
 
 ## 使用建议

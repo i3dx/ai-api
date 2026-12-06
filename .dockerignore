@@ -1,0 +1,37 @@
+# Git & CI
+.git
+.gitignore
+.github
+.dockerignore
+Dockerfile
+docker-compose*.yml
+docker-compose*.yaml
+
+# Python 缓存与虚拟环境
+__pycache__
+**/__pycache__
+*.py[cod]
+**/*.py[cod]
+*$py.class
+.venv
+venv
+env
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# 测试与本地配置
+tests
+.env
+.env.*
+.vscode
+.idea
+.claude
+
+# 文档与系统文件
+*.md
+Thumbs.db
+[Dd]esktop.ini
+.DS_Store
