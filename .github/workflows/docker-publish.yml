@@ -1,54 +1,54 @@
 name: Build and Push Docker Image
 
 on:
-  # 1. 日常推送代码：自动触发，仅更新 latest
   push:
     branches: [ "main", "master" ]
-
-  # 2. 手动发版触发：在网页上输入可选的版本号
   workflow_dispatch:
     inputs:
       version:
-        description: '输入版本号（例如 v1.0.0，留空则只更新 latest）'
-        required: false
+        description: '输入版本号（例如 v1.0.0）'
+        required: true
         type: string
+
+permissions:
+  contents: read
+  packages: write
 
 jobs:
   build-and-push:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
     steps:
-      - name: 1. 拉取仓库代码
-        uses: actions/checkout@v4
-
-      - name: 2. 配置 Docker Buildx（支持多架构）
-        uses: docker/setup-buildx-action@v3
-
-      - name: 3. 登录 GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 4. 生成镜像标签
-        id: meta
+      - id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            # 无论哪种方式触发，都会更新 latest 标签
             type=raw,value=latest
-            # 只有当你在网页手动输入了版本号时，才额外生成该版本号标签
-            type=raw,value=${{ github.event.inputs.version }},enable=${{ github.event.inputs.version != '' }}
-
-      - name: 5. 构建并推送镜像
-        uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+
+  tag-existing-image:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 秒级追加新标签
+        run: |
+          IMAGE_NAME=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          docker buildx imagetools create -t ${IMAGE_NAME}:${{ github.event.inputs.version }} ${IMAGE_NAME}:latest
