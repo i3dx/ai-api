@@ -302,11 +302,11 @@ def classify_429(response_text: str) -> str:
     """
     解析 429 响应体，区分限流类型：
       'request_too_large' - 单次请求超过模型/速率上限（换 key 无效，立即失败）
-      'quota_exhausted'   - 账单/硬配额耗尽或泛化 quota 错误（换 key 无意义，立即失败）
+      'quota_exhausted'   - 账单/硬配额耗尽（换 key 无意义，立即失败）
       'tpd'               - 每日 Token 用量超限（跨项目 key 可能有效，长冷却 + 有限次换 key）
       'tpm'               - 每分钟 Token 用量超限（跨项目 key 可能有效，短冷却 + 有限次换 key）
       'rpd'               - 每日请求数超限（换 key 有效，长冷却）
-      'rpm'               - 每分钟/每秒请求频率超限（换 key 有效，短冷却）
+      'rpm'               - 每分钟/每秒请求频率超限或通用资源限流（换 key 有效，短冷却）
       'unknown'           - 无法判断，不继续轮询，直接将结果返回下游
     """
     text_lower = response_text.lower()
@@ -352,7 +352,7 @@ def classify_429(response_text: str) -> str:
     ]):
         return "rpd"
 
-    # 5. RPM / 请求频率关键词（兼容 Gemini 的 RPM quota 报错）
+    # 5. 明确的 RPM / 请求频率关键词（兼容 Gemini 的 RPM quota 报错）
     if _RPM_WORD_RE.search(text_lower) or any(k in text_lower for k in [
         "requests per minute",
         "requests_per_minute",
@@ -367,18 +367,27 @@ def classify_429(response_text: str) -> str:
     ]):
         return "rpm"
 
-    # 6. 账单 / 硬配额耗尽及兜底泛化额度/Token 关键词
+    # 6. 明确的账单 / 硬配额耗尽关键词（置于通用 resource_exhausted 之前，避免 Gemini JSON status 覆盖账单报错）
     if any(k in text_lower for k in [
         "insufficient_quota",
         "exceeded your current quota",
         "billing",
         "credit",
         "spending limit",
+        "spending_limit",
         "hard limit",
-        "quota",
-        "token",
+        "hard_limit",
     ]):
         return "quota_exhausted"
+
+    # 7. Gemini 等上游通用的资源耗尽/并发限流文案（如 "Resource has been exhausted (e.g. check quota)."）
+    #    此类报错通常为单项目/单 Key 瞬时或配额受限，允许短冷却并切换到下一个 Key
+    if any(k in text_lower for k in [
+        "resource has been exhausted",
+        "resource exhausted",
+        "resource_exhausted",
+    ]):
+        return "rpm"
 
     return "unknown"
 
@@ -598,7 +607,6 @@ def _handle_upstream_error_response(
     if status_code == 429:
         kind = classify_429(response_text)
         retry_after_header = headers.get("retry-after") if headers else None
-        retry_after = retry_after_header or str(RPM_COOLDOWN_SECONDS)
 
         if kind == "request_too_large":
             logger.warning(
@@ -608,18 +616,19 @@ def _handle_upstream_error_response(
             raise HTTPException(
                 status_code=429,
                 detail=response_text or "Request exceeds token limit.",
-                headers={"Retry-After": str(retry_after)} if retry_after_header else None,
+                headers={"Retry-After": str(retry_after_header)} if retry_after_header else None,
             )
 
         if kind == "quota_exhausted":
+            retry_after_log = f" Retry-After: {retry_after_header}s." if retry_after_header else ""
             logger.warning(
-                f"{prefix}Quota/billing exhausted with key {mask_key(api_key)} ({scope_label}). "
-                f"Retry-After: {retry_after}s. Stopping key rotation."
+                f"{prefix}Quota/billing exhausted with key {mask_key(api_key)} ({scope_label})."
+                f"{retry_after_log} Stopping key rotation."
             )
             raise HTTPException(
                 status_code=429,
-                detail=response_text or f"Token quota exceeded. Please retry after {retry_after}s.",
-                headers={"Retry-After": str(retry_after)},
+                detail=response_text or "Quota/billing exhausted.",
+                headers={"Retry-After": str(retry_after_header)} if retry_after_header else None,
             )
 
         if kind in {"tpm", "tpd"}:
@@ -644,10 +653,20 @@ def _handle_upstream_error_response(
                 f"({scope_label}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried, "
                 f"max TPM switches={MAX_TPM_KEY_RETRIES}); stopping key rotation."
             )
+            default_cooldown = RPD_COOLDOWN_SECONDS if kind in LONG_COOLDOWN_KINDS else RPM_COOLDOWN_SECONDS
+            fallback_retry_after = (
+                str(retry_after_header)
+                if retry_after_header
+                else (str(math.ceil(default_cooldown)) if default_cooldown > 0 else None)
+            )
             raise HTTPException(
                 status_code=429,
-                detail=response_text or f"Token quota exceeded. Please retry after {retry_after}s.",
-                headers={"Retry-After": str(retry_after)},
+                detail=response_text or (
+                    f"Token quota exceeded. Please retry after {fallback_retry_after}s."
+                    if fallback_retry_after
+                    else "Token quota exceeded."
+                ),
+                headers={"Retry-After": fallback_retry_after} if fallback_retry_after else None,
             )
 
         if kind in {"rpm", "rpd"}:
@@ -671,7 +690,7 @@ def _handle_upstream_error_response(
         raise HTTPException(
             status_code=429,
             detail=response_text,
-            headers={"Retry-After": str(retry_after)} if retry_after_header else None,
+            headers={"Retry-After": str(retry_after_header)} if retry_after_header else None,
         )
 
     if status_code in RETRY_TRANSIENT:
