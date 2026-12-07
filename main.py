@@ -1,5 +1,6 @@
 import asyncio
 from collections import OrderedDict
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -10,6 +11,7 @@ import math
 import re
 import secrets
 import time
+from typing import NoReturn
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -45,7 +47,7 @@ API_KEYS = config.settings.API_KEYS
 ALLOWED_TOKENS = config.settings.ALLOWED_TOKENS
 DEFAULT_MODEL_SCOPE = "__default__"
 MAX_MODEL_SCOPES = 1024
-model_key_cycles: OrderedDict[str, tuple[tuple[str, ...], object]] = OrderedDict()
+model_key_cycles: OrderedDict[str, tuple[tuple[str, ...], Iterator[str]]] = OrderedDict()
 key_lock = asyncio.Lock()
 GLOBAL_THROTTLE_INTERVAL = config.settings.GLOBAL_THROTTLE_INTERVAL
 KEY_THROTTLE_INTERVAL = config.settings.KEY_THROTTLE_INTERVAL
@@ -235,7 +237,7 @@ def _format_scope_log(raw_model: str | None, scope_model: str) -> str:
     return "scope=account"
 
 
-def _get_model_key_cycle(model: str):
+def _get_model_key_cycle(model: str) -> Iterator[str]:
     keys_snapshot = tuple(API_KEYS)
     entry = model_key_cycles.get(model)
     if entry is not None and entry[0] == keys_snapshot:
@@ -722,7 +724,7 @@ def _handle_upstream_error_response(
     raise HTTPException(status_code=status_code, detail=response_text)
 
 
-def _raise_all_keys_exhausted(is_stream: bool, model: str = DEFAULT_MODEL_SCOPE) -> None:
+def _raise_all_keys_exhausted(is_stream: bool, model: str = DEFAULT_MODEL_SCOPE) -> NoReturn:
     norm_model = _normalize_scope_model(model)
     min_remaining = _min_remaining_cooldown_seconds(model=norm_model)
     headers = {"Retry-After": str(math.ceil(min_remaining))} if min_remaining > 0 else None
