@@ -464,14 +464,13 @@ def mark_key_cooldown(
     kind: str = "rpm",
     retry_after_seconds: float | None = None,
     model: str = DEFAULT_MODEL_SCOPE,
-):
+) -> float:
     """将 (api_key, model) 标记为 RPM/RPD/TPM/TPD 冷却状态，冷却期间尽量避免再次选用"""
     norm_model = _normalize_scope_model(model)
     scope = (api_key, norm_model)
     scope_label = _format_scope_log(model, norm_model)
     default_cooldown = RPD_COOLDOWN_SECONDS if kind in LONG_COOLDOWN_KINDS else RPM_COOLDOWN_SECONDS
     streak = key_consecutive_429.get(scope, 0) + 1
-    key_consecutive_429[scope] = streak
 
     if retry_after_seconds is not None and retry_after_seconds > 0:
         cooldown = retry_after_seconds
@@ -486,7 +485,8 @@ def mark_key_cooldown(
     if cooldown <= 0:
         key_rpm_cooldown_until.pop(scope, None)
         key_cooldown_kinds.pop(scope, None)
-        return
+        key_consecutive_429.pop(scope, None)
+        return 0.0
 
     now = time.monotonic()
     new_expire = now + cooldown
@@ -500,8 +500,9 @@ def mark_key_cooldown(
         and existing_expire > new_expire
         and kind not in LONG_COOLDOWN_KINDS
     ):
-        return
+        return existing_expire - now
 
+    key_consecutive_429[scope] = streak
     key_rpm_cooldown_until[scope] = new_expire
     if existing_expire is not None and existing_expire > now and existing_kind in LONG_COOLDOWN_KINDS and kind not in LONG_COOLDOWN_KINDS:
         key_cooldown_kinds[scope] = existing_kind
@@ -525,6 +526,7 @@ def mark_key_cooldown(
     logger.info(
         f"Key {mask_key(api_key)} ({scope_label}) marked {kind.upper()} cooldown for {cooldown:.1f}s{streak_info}"
     )
+    return cooldown
 
 
 def mark_rpm_cooldown(
@@ -698,7 +700,7 @@ def _handle_upstream_error_response(
             )
 
         if kind in {"tpm", "tpd"}:
-            mark_key_cooldown(
+            applied_cooldown = mark_key_cooldown(
                 api_key,
                 kind=kind,
                 retry_after_seconds=parse_retry_after_seconds(headers),
@@ -719,11 +721,10 @@ def _handle_upstream_error_response(
                 f"({scope_label}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried, "
                 f"max TPM switches={MAX_TPM_KEY_RETRIES}); stopping key rotation: {snippet}"
             )
-            default_cooldown = RPD_COOLDOWN_SECONDS if kind in LONG_COOLDOWN_KINDS else RPM_COOLDOWN_SECONDS
             fallback_retry_after = (
                 str(retry_after_header)
                 if retry_after_header
-                else (str(math.ceil(default_cooldown)) if default_cooldown > 0 else None)
+                else (str(math.ceil(applied_cooldown)) if applied_cooldown > 0 else None)
             )
             raise HTTPException(
                 status_code=429,
@@ -736,7 +737,7 @@ def _handle_upstream_error_response(
             )
 
         if kind in {"rpm", "rpd"}:
-            mark_key_cooldown(
+            applied_cooldown = mark_key_cooldown(
                 api_key,
                 kind=kind,
                 retry_after_seconds=parse_retry_after_seconds(headers),
@@ -752,16 +753,22 @@ def _handle_upstream_error_response(
                 )
                 return transient_attempts, tpm_attempts, next_rpm, 0.0
 
+            if len(key_issue_tried) >= len(API_KEYS):
+                logger.warning(
+                    f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
+                    f"({scope_label}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried): {snippet}"
+                )
+                _raise_all_keys_exhausted(is_stream=is_stream, model=model)
+
             logger.warning(
                 f"{prefix}{kind.upper()} rate limit persisted with key {mask_key(api_key)} "
                 f"({scope_label}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried, "
                 f"max RPM switches={MAX_RPM_KEY_RETRIES}); stopping key rotation: {snippet}"
             )
-            default_cooldown = RPD_COOLDOWN_SECONDS if kind in LONG_COOLDOWN_KINDS else RPM_COOLDOWN_SECONDS
             fallback_retry_after = (
                 str(retry_after_header)
                 if retry_after_header
-                else (str(math.ceil(default_cooldown)) if default_cooldown > 0 else None)
+                else (str(math.ceil(applied_cooldown)) if applied_cooldown > 0 else None)
             )
             raise HTTPException(
                 status_code=429,
