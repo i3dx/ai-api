@@ -1,0 +1,73 @@
+name: Safe Cleanup Untagged GHCR Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '仅预览（不实际删除）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  cleanup-untagged:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Delete orphaned untagged versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          PKG=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER}/${PKG}"
+
+          OWNER_TYPE=$(gh api "/users/${OWNER}" --jq '.type')
+          if [ "$OWNER_TYPE" = "Organization" ]; then
+            API_BASE="/orgs/${OWNER}/packages/container/${PKG}/versions"
+          else
+            API_BASE="/users/${OWNER}/packages/container/${PKG}/versions"
+          fi
+
+          VERSIONS_JSON=$(gh api --paginate "${API_BASE}?per_page=100" | jq -s 'add // []')
+
+          TAGS=$(echo "$VERSIONS_JSON" | jq -r '.[].metadata.container.tags[]? // empty' | sort -u)
+          if [ -z "$TAGS" ]; then
+            echo "未找到任何带标签的镜像，为防止误删已中止。"
+            exit 0
+          fi
+
+          PROTECTED_FILE=$(mktemp)
+          while IFS= read -r TAG; do
+            [ -z "$TAG" ] && continue
+            echo "检查标签引用: ${TAG}"
+            docker buildx imagetools inspect --raw "${IMAGE}:${TAG}" \
+              | jq -r '.manifests[]?.digest // empty' >> "$PROTECTED_FILE"
+          done <<< "$TAGS"
+
+          echo "$VERSIONS_JSON" | jq -c '.[] | select((.metadata.container.tags // []) | length == 0)' \
+          | while IFS= read -r VER; do
+            ID=$(echo "$VER" | jq -r '.id')
+            DIGEST=$(echo "$VER" | jq -r '.name')
+
+            if grep -Fxq "$DIGEST" "$PROTECTED_FILE"; then
+              echo "保留（正被带标签镜像引用）: ${DIGEST}"
+            elif [ "${DRY_RUN:-true}" = "true" ]; then
+              echo "[预览] 将删除孤立镜像: ${DIGEST} (id=${ID})"
+            else
+              echo "删除孤立镜像: ${DIGEST} (id=${ID})"
+              gh api --method DELETE "${API_BASE}/${ID}"
+            fi
+          done
