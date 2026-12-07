@@ -55,6 +55,7 @@ GLOBAL_THROTTLE_INTERVAL = config.settings.GLOBAL_THROTTLE_INTERVAL
 KEY_THROTTLE_INTERVAL = config.settings.KEY_THROTTLE_INTERVAL
 RPM_COOLDOWN_SECONDS = config.settings.RPM_COOLDOWN_SECONDS
 RPD_COOLDOWN_SECONDS = config.settings.RPD_COOLDOWN_SECONDS
+MAX_RPM_KEY_RETRIES = int(getattr(config.settings, "MAX_RPM_KEY_RETRIES", 2))
 MAX_TPM_KEY_RETRIES = config.settings.MAX_TPM_KEY_RETRIES
 RATE_LIMIT_PER_MODEL = bool(getattr(config.settings, "RATE_LIMIT_PER_MODEL", False))
 BASE_URL = config.settings.BASE_URL.rstrip("/")
@@ -72,7 +73,7 @@ if not API_KEYS:
 
 # ===== 错误与超时配置 =====
 RETRY_TRANSIENT = {500, 502, 503, 504}  # 上游临时性故障，有限次重试
-MAX_TRANSIENT_RETRIES = int(getattr(config.settings, "MAX_TRANSIENT_RETRIES", 3))
+MAX_TRANSIENT_RETRIES = int(getattr(config.settings, "MAX_TRANSIENT_RETRIES", 1))
 TRANSIENT_RETRY_BASE_DELAY = 2.0
 TRANSIENT_RETRY_MAX_DELAY = 15.0
 
@@ -233,7 +234,9 @@ key_throttle_locks: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
 # ===== RPM / RPD / TPM 冷却状态（按 (api_key, model) 独立统计） =====
 key_rpm_cooldown_until: dict[tuple[str, str], float] = {}  # {(api_key, model): cooldown_expire_timestamp}
 key_cooldown_kinds: dict[tuple[str, str], str] = {}       # {(api_key, model): "rpm" | "rpd" | "tpm" | "tpd"}
+key_consecutive_429: dict[tuple[str, str], int] = {}      # {(api_key, model): consecutive 429 count}
 LONG_COOLDOWN_KINDS = {"rpd", "tpd"}
+MAX_SHORT_COOLDOWN_BACKOFF_EXP = 4  # 短冷却连续 429 最多翻倍至 2^4 = 16x (且不超过 RPD_COOLDOWN_SECONDS)
 
 
 def _normalize_model_label(model: str | None) -> str:
@@ -451,6 +454,11 @@ def parse_retry_after_seconds(headers) -> float | None:
     return None
 
 
+def _reset_key_429_streak(api_key: str, model: str = DEFAULT_MODEL_SCOPE) -> None:
+    norm_model = _normalize_scope_model(model)
+    key_consecutive_429.pop((api_key, norm_model), None)
+
+
 def mark_key_cooldown(
     api_key: str,
     kind: str = "rpm",
@@ -462,11 +470,19 @@ def mark_key_cooldown(
     scope = (api_key, norm_model)
     scope_label = _format_scope_log(model, norm_model)
     default_cooldown = RPD_COOLDOWN_SECONDS if kind in LONG_COOLDOWN_KINDS else RPM_COOLDOWN_SECONDS
-    cooldown = (
-        retry_after_seconds
-        if retry_after_seconds is not None and retry_after_seconds > 0
-        else default_cooldown
-    )
+    streak = key_consecutive_429.get(scope, 0) + 1
+    key_consecutive_429[scope] = streak
+
+    if retry_after_seconds is not None and retry_after_seconds > 0:
+        cooldown = retry_after_seconds
+    elif kind not in LONG_COOLDOWN_KINDS and default_cooldown > 0:
+        multiplier = 2 ** min(streak - 1, MAX_SHORT_COOLDOWN_BACKOFF_EXP)
+        cooldown = default_cooldown * multiplier
+        if RPD_COOLDOWN_SECONDS > 0:
+            cooldown = min(cooldown, max(default_cooldown, RPD_COOLDOWN_SECONDS))
+    else:
+        cooldown = default_cooldown
+
     if cooldown <= 0:
         key_rpm_cooldown_until.pop(scope, None)
         key_cooldown_kinds.pop(scope, None)
@@ -498,13 +514,16 @@ def mark_key_cooldown(
         for s in expired_scopes:
             key_rpm_cooldown_until.pop(s, None)
             key_cooldown_kinds.pop(s, None)
+            key_consecutive_429.pop(s, None)
         while len(key_rpm_cooldown_until) > max_entries:
             oldest_scope = min(key_rpm_cooldown_until, key=lambda s: key_rpm_cooldown_until[s])
             key_rpm_cooldown_until.pop(oldest_scope, None)
             key_cooldown_kinds.pop(oldest_scope, None)
+            key_consecutive_429.pop(oldest_scope, None)
 
+    streak_info = f", streak={streak}" if streak > 1 else ""
     logger.info(
-        f"Key {mask_key(api_key)} ({scope_label}) marked {kind.upper()} cooldown for {cooldown:.1f}s"
+        f"Key {mask_key(api_key)} ({scope_label}) marked {kind.upper()} cooldown for {cooldown:.1f}s{streak_info}"
     )
 
 
@@ -641,10 +660,11 @@ def _handle_upstream_error_response(
     key_issue_tried: set[str],
     transient_attempts: int,
     tpm_attempts: int,
+    rpm_attempts: int,
     is_stream: bool,
     model: str = DEFAULT_MODEL_SCOPE,
-) -> tuple[int, int, float]:
-    """Decide whether to retry (returning updated transient_attempts, tpm_attempts, and delay) or raise."""
+) -> tuple[int, int, int, float]:
+    """Decide whether to retry (returning updated transient_attempts, tpm_attempts, rpm_attempts, and delay) or raise."""
     prefix = "[Stream] " if is_stream else ""
     norm_model = _normalize_scope_model(model)
     scope_label = _format_scope_log(model, norm_model)
@@ -692,7 +712,7 @@ def _handle_upstream_error_response(
                     f"({scope_label}, key-switch {next_tpm}/{MAX_TPM_KEY_RETRIES}, "
                     f"{len(key_issue_tried)}/{len(API_KEYS)} keys tried); rotating to next key: {snippet}"
                 )
-                return transient_attempts, next_tpm, 0.0
+                return transient_attempts, next_tpm, rpm_attempts, 0.0
 
             logger.warning(
                 f"{prefix}{kind.upper()} limit persisted with key {mask_key(api_key)} "
@@ -723,11 +743,35 @@ def _handle_upstream_error_response(
                 model=model,
             )
             key_issue_tried.add(api_key)
+            next_rpm = rpm_attempts + 1
+            if next_rpm <= MAX_RPM_KEY_RETRIES and len(key_issue_tried) < len(API_KEYS):
+                logger.warning(
+                    f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
+                    f"({scope_label}, key-switch {next_rpm}/{MAX_RPM_KEY_RETRIES}, "
+                    f"{len(key_issue_tried)}/{len(API_KEYS)} keys tried); rotating to next key: {snippet}"
+                )
+                return transient_attempts, tpm_attempts, next_rpm, 0.0
+
             logger.warning(
-                f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
-                f"({scope_label}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried): {snippet}"
+                f"{prefix}{kind.upper()} rate limit persisted with key {mask_key(api_key)} "
+                f"({scope_label}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried, "
+                f"max RPM switches={MAX_RPM_KEY_RETRIES}); stopping key rotation: {snippet}"
             )
-            return transient_attempts, tpm_attempts, 0.0
+            default_cooldown = RPD_COOLDOWN_SECONDS if kind in LONG_COOLDOWN_KINDS else RPM_COOLDOWN_SECONDS
+            fallback_retry_after = (
+                str(retry_after_header)
+                if retry_after_header
+                else (str(math.ceil(default_cooldown)) if default_cooldown > 0 else None)
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=response_text or (
+                    f"Rate limit exceeded. Please retry after {fallback_retry_after}s."
+                    if fallback_retry_after
+                    else "Rate limit exceeded."
+                ),
+                headers={"Retry-After": fallback_retry_after} if fallback_retry_after else None,
+            )
 
         logger.warning(
             f"{prefix}Unclassified 429 with key {mask_key(api_key)} ({scope_label}); "
@@ -747,7 +791,7 @@ def _handle_upstream_error_response(
                 f"{prefix}HTTP {status_code} (transient, retry {next_transient}/{MAX_TRANSIENT_RETRIES}, "
                 f"wait {delay:.2f}s) with key {mask_key(api_key)}: {response_text[:200]}"
             )
-            return next_transient, tpm_attempts, delay
+            return next_transient, tpm_attempts, rpm_attempts, delay
 
         logger.error(
             f"{prefix}HTTP {status_code} persisted after {MAX_TRANSIENT_RETRIES} retries "
@@ -859,9 +903,19 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
     key_issue_tried: set[str] = set()
     transient_attempts = 0
     tpm_attempts = 0
+    rpm_attempts = 0
     attempt = 0
+    pinned_api_key: str | None = None
 
-    while (api_key := await _pick_next_key(key_issue_tried, model=model)) is not None:
+    while True:
+        if pinned_api_key is not None:
+            api_key = pinned_api_key
+            pinned_api_key = None
+        else:
+            api_key = await _pick_next_key(key_issue_tried, model=model)
+            if api_key is None:
+                break
+
         attempt += 1
         logger.info(f"Using API key (attempt {attempt}, {scope_label}): {mask_key(api_key)}")
         client, owns_client = get_http_client()
@@ -886,6 +940,7 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
                 response = await client.post(url, json=body, headers=headers, timeout=req_timeout)
 
             if response.status_code == 200:
+                _reset_key_429_streak(api_key, model=model)
                 logger.info(f"Request successful with key {mask_key(api_key)} ({scope_label})")
                 try:
                     return response.json()
@@ -896,7 +951,7 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
                         detail="Invalid JSON response received from upstream.",
                     )
 
-            transient_attempts, tpm_attempts, delay = _handle_upstream_error_response(
+            transient_attempts, tpm_attempts, rpm_attempts, delay = _handle_upstream_error_response(
                 response.status_code,
                 response.text,
                 response.headers,
@@ -904,10 +959,12 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
                 key_issue_tried,
                 transient_attempts,
                 tpm_attempts,
+                rpm_attempts,
                 is_stream=False,
                 model=model,
             )
             if delay > 0:
+                pinned_api_key = api_key
                 await asyncio.sleep(delay)
 
         except HTTPException:
@@ -928,6 +985,7 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
             logger.error(f"Unexpected error with key {mask_key(api_key)}: {str(e)}")
             if transient_attempts > MAX_TRANSIENT_RETRIES:
                 raise HTTPException(status_code=502, detail=f"Upstream request failed: {str(e)}")
+            pinned_api_key = api_key
             await asyncio.sleep(_compute_transient_retry_delay(transient_attempts))
 
         finally:
@@ -946,9 +1004,19 @@ async def call_streaming_with_retry(path: str, body: dict):
     key_issue_tried: set[str] = set()
     transient_attempts = 0
     tpm_attempts = 0
+    rpm_attempts = 0
     attempt = 0
+    pinned_api_key: str | None = None
 
-    while (api_key := await _pick_next_key(key_issue_tried, model=model)) is not None:
+    while True:
+        if pinned_api_key is not None:
+            api_key = pinned_api_key
+            pinned_api_key = None
+        else:
+            api_key = await _pick_next_key(key_issue_tried, model=model)
+            if api_key is None:
+                break
+
         attempt += 1
         logger.info(f"Using API key (stream, attempt {attempt}, {scope_label}): {mask_key(api_key)}")
         client, owns_client = get_http_client()
@@ -977,6 +1045,7 @@ async def call_streaming_with_retry(path: str, body: dict):
             response = await client.send(request, stream=True)
 
             if response.status_code == 200:
+                _reset_key_429_streak(api_key, model=model)
                 logger.info(f"Streaming request successful with key {mask_key(api_key)} ({scope_label})")
                 return response, client, owns_client, api_key
 
@@ -987,7 +1056,7 @@ async def call_streaming_with_retry(path: str, body: dict):
             response = None
             owns_client = False
 
-            transient_attempts, tpm_attempts, delay = _handle_upstream_error_response(
+            transient_attempts, tpm_attempts, rpm_attempts, delay = _handle_upstream_error_response(
                 status_code,
                 error_body.decode(errors="replace"),
                 resp_headers,
@@ -995,10 +1064,12 @@ async def call_streaming_with_retry(path: str, body: dict):
                 key_issue_tried,
                 transient_attempts,
                 tpm_attempts,
+                rpm_attempts,
                 is_stream=True,
                 model=model,
             )
             if delay > 0:
+                pinned_api_key = api_key
                 await asyncio.sleep(delay)
 
         except HTTPException:
@@ -1023,6 +1094,7 @@ async def call_streaming_with_retry(path: str, body: dict):
             logger.error(f"Unexpected streaming error with key {mask_key(api_key)}: {str(e)}")
             if transient_attempts > MAX_TRANSIENT_RETRIES:
                 raise HTTPException(status_code=502, detail=f"Upstream streaming request failed: {str(e)}")
+            pinned_api_key = api_key
             await asyncio.sleep(_compute_transient_retry_delay(transient_attempts))
 
     _raise_all_keys_exhausted(is_stream=True, model=model)

@@ -41,11 +41,11 @@
 默认会对以下状态码进行重试：
 
 - `429`：自动区分为以下几类限流（默认 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并统计；设为 `true` 时按 `(Key, Model)` 独立统计；当所有 Key 均处于冷却中时，直接快速返回 `429` 与 `Retry-After`，不再强行探测冷却中的 Key）：
-  - `RPM`（每分钟/每秒请求频率超限）：标记当前 `(Key, Model)` 短冷却（优先参考上游 `Retry-After`，否则使用 `RPM_COOLDOWN_SECONDS`），并自动切换到下一个 Key 轮询
-  - `RPD`（每日请求数超限，如 Gemini `RequestsPerDay`）：标记当前 `(Key, Model)` 长冷却（优先参考上游 `Retry-After`，否则使用 `RPD_COOLDOWN_SECONDS`），自动切换到下一个 Key 轮询；若某模型下所有 Key 均处于 RPD/TPD 长冷却中，则直接对该模型快速返回 `429` 与 `Retry-After`，避免反复探活刷新冷却时间
-  - `TPM` / `TPD`（分钟/每日 Token 累计超限）：标记当前 `(Key, Model)` 冷却（TPM 用短冷却、TPD 用长冷却），并在 `MAX_TPM_KEY_RETRIES`（默认 `2` 次）上限内尝试切换跨项目 Key；超过切换上限则停止继续轮询，防止触发未知账号级风控或重复打爆全部 Key
+  - `RPM`（每分钟/每秒请求频率超限）：标记当前冷却（优先参考上游 `Retry-After`，否则使用 `RPM_COOLDOWN_SECONDS`，且同一 Key 连续触发 `429` 时冷却时长按指数翻倍退避，收到 `200 OK` 后清零），并在 `MAX_RPM_KEY_RETRIES`（默认 `2` 次）上限内尝试切换下一个 Key
+  - `RPD`（每日请求数超限，如 Gemini `RequestsPerDay`）：标记当前长冷却（优先参考上游 `Retry-After`，否则使用 `RPD_COOLDOWN_SECONDS`），在 `MAX_RPM_KEY_RETRIES` 上限内尝试切换下一个 Key；若所有 Key 均处于冷却中，则直接快速返回 `429` 与 `Retry-After`，避免反复探活刷新冷却时间
+  - `TPM` / `TPD`（分钟/每日 Token 累计超限）：标记当前冷却（TPM 用短冷却并支持连续退避、TPD 用长冷却），并在 `MAX_TPM_KEY_RETRIES`（默认 `2` 次）上限内尝试切换跨项目 Key；超过切换上限则停止继续轮询，防止触发未知账号级风控或重复打爆全部 Key
   - `request_too_large`（单次请求体超过上限，如 `Requested > Limit`）、`quota_exhausted`（账单/硬配额耗尽）或无法分类的 `429`：立即停止轮询，将上游错误透传返回给下游
-- `500`、`502`、`503`、`504` 及上游网络/连接异常：认为属于临时故障，采用带随机抖动的轻度指数退避（基准 `2s`、上限 `15s`、`±20%` 抖动）最多重试 `MAX_TRANSIENT_RETRIES`（默认 `3`）次
+- `500`、`502`、`503`、`504` 及上游网络/连接异常：认为属于临时故障，采用带随机抖动的轻度指数退避（基准 `2s`、上限 `15s`、`±20%` 抖动）最多重试 `MAX_TRANSIENT_RETRIES`（默认 `1`）次；其中 HTTP `5xx` 会在原 Key 上退避重试，不再切换 Key 污染多个 Key 的额度
 - `401`、`403`、`408` 等非临时性客户端/鉴权错误：直接透传返回，不再重试或换 Key
 
 上游请求默认超时配置为：连接 `15s`、读取 `600s`（可通过 `UPSTREAM_READ_TIMEOUT` 调整）、写入 `60s`、连接池 `30s`；若发生读取超时，服务会直接返回 `504`（若流式响应已发出 `200 OK` 头，则在流内返回 OpenAI 格式 `504` 错误事件）。
@@ -105,8 +105,9 @@ GLOBAL_THROTTLE_INTERVAL=1.0
 KEY_THROTTLE_INTERVAL=6.0
 RPM_COOLDOWN_SECONDS=60.0
 RPD_COOLDOWN_SECONDS=3600.0
+MAX_RPM_KEY_RETRIES=2
 MAX_TPM_KEY_RETRIES=2
-MAX_TRANSIENT_RETRIES=3
+MAX_TRANSIENT_RETRIES=1
 RATE_LIMIT_PER_MODEL=false
 UPSTREAM_READ_TIMEOUT=600.0
 SSE_HEARTBEAT_INTERVAL=15.0
@@ -124,8 +125,9 @@ STREAM_PRE_RESPONSE_WAIT=2.0
 - `KEY_THROTTLE_INTERVAL`：单 Key 两次使用之间的最小间隔（默认 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并计算；设为 `true` 时按 `(Key, Model)` 独立计算），单位秒，默认 `6.0`
 - `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `60.0`
 - `RPD_COOLDOWN_SECONDS`：触发 RPD/TPD（每日请求或 Token 限制）类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `3600.0`
+- `MAX_RPM_KEY_RETRIES`：触发 RPM/RPD 类型 `429` 时单次请求最多额外切换的 Key 次数（设为 `0` 表示遇到即立即终止），默认 `2`
 - `MAX_TPM_KEY_RETRIES`：触发 TPM/TPD 类型 `429` 时单次请求最多额外切换的 Key 次数（设为 `0` 表示遇到即立即终止），默认 `2`
-- `MAX_TRANSIENT_RETRIES`：触发 `500/502/503/504` 或上游瞬时网络故障时的最大重试次数（设为 `0` 表示不重试），默认 `3`
+- `MAX_TRANSIENT_RETRIES`：触发 `500/502/503/504` 或上游瞬时网络故障时的最大重试次数（设为 `0` 表示不重试），默认 `1`
 - `RATE_LIMIT_PER_MODEL`：是否按 `(Key, Model)` 独立统计限流、冷却、单 Key 节流与轮询游标，布尔值，默认 `False`（按整个账号/Key 合并统计，更安全）；若确认上游供应商按模型独立计算配额且不共享限流，可设为 `true`
 - `UPSTREAM_READ_TIMEOUT`：上游请求读取超时时长（涵盖首包等待与流式相邻分片间隔），单位秒，必须大于 `0`，默认 `600.0`
 - `SSE_HEARTBEAT_INTERVAL`：流式响应等待上游或分片静默时向下游发送 `: keep-alive\n\n` 心跳的间隔，单位秒，默认 `15.0`（设为 `0` 可禁用周期性心跳）
