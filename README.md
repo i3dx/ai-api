@@ -15,9 +15,9 @@
 
 ## 当前特性
 
-- 多 API Key 按模型独立轮询（可通过 `RATE_LIMIT_PER_MODEL=false` 切换为按 Key 统一轮询）
+- 多 API Key 轮询（默认按 Key 统一轮询；可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立轮询）
 - 全局限频控制，避免请求过于密集
-- 单 Key 限频与冷却控制，默认按 `(Key, Model)` 独立统计以兼容按模型分摊配额的供应商；也可通过 `RATE_LIMIT_PER_MODEL=false` 合并为按 Key 统一统计（适配整个账号/免费模型共享配额的供应商）
+- 单 Key 限频与冷却控制，默认按整个 Key（账号）合并统计以防止多模型并发打爆同一账号配额；也可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立统计（适配按模型分摊配额的供应商）
 - 自动重试与换 Key
 - 支持非流式和流式聊天补全
 - 支持 `embeddings` 透传
@@ -33,14 +33,14 @@
 请求进入后大致会经历以下流程：
 
 1. 校验客户端传入的 Bearer Token
-2. 按当前请求 `model` 的独立轮询顺序选择一个上游 API Key（跳过该模型处于冷却中的 Key）
-3. 执行全局限频与 `(Key, Model)` 单键单模型限频
+2. 按轮询顺序选择一个上游 API Key（跳过处于冷却中的 Key）
+3. 执行全局限频与单 Key 限频（默认按整个账号/Key 合并统计）
 4. 将请求转发给上游兼容接口
 5. 如果遇到可恢复错误，则自动重试或切换到下一个 Key
 
 默认会对以下状态码进行重试：
 
-- `429`：自动区分为以下几类限流（当 `RATE_LIMIT_PER_MODEL=true` 时按 `(Key, Model)` 独立统计；当 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并统计）：
+- `429`：自动区分为以下几类限流（默认 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并统计；设为 `true` 时按 `(Key, Model)` 独立统计；当所有 Key 均处于冷却中时，直接快速返回 `429` 与 `Retry-After`，不再强行探测冷却中的 Key）：
   - `RPM`（每分钟/每秒请求频率超限）：标记当前 `(Key, Model)` 短冷却（优先参考上游 `Retry-After`，否则使用 `RPM_COOLDOWN_SECONDS`），并自动切换到下一个 Key 轮询
   - `RPD`（每日请求数超限，如 Gemini `RequestsPerDay`）：标记当前 `(Key, Model)` 长冷却（优先参考上游 `Retry-After`，否则使用 `RPD_COOLDOWN_SECONDS`），自动切换到下一个 Key 轮询；若某模型下所有 Key 均处于 RPD/TPD 长冷却中，则直接对该模型快速返回 `429` 与 `Retry-After`，避免反复探活刷新冷却时间
   - `TPM` / `TPD`（分钟/每日 Token 累计超限）：标记当前 `(Key, Model)` 冷却（TPM 用短冷却、TPD 用长冷却），并在 `MAX_TPM_KEY_RETRIES`（默认 `2` 次）上限内尝试切换跨项目 Key；超过切换上限则停止继续轮询，防止触发未知账号级风控或重复打爆全部 Key
@@ -107,7 +107,7 @@ RPM_COOLDOWN_SECONDS=60.0
 RPD_COOLDOWN_SECONDS=3600.0
 MAX_TPM_KEY_RETRIES=2
 MAX_TRANSIENT_RETRIES=3
-RATE_LIMIT_PER_MODEL=true
+RATE_LIMIT_PER_MODEL=false
 UPSTREAM_READ_TIMEOUT=600.0
 SSE_HEARTBEAT_INTERVAL=15.0
 STREAM_PRE_RESPONSE_WAIT=2.0
@@ -121,12 +121,12 @@ STREAM_PRE_RESPONSE_WAIT=2.0
 - `BACKEND_MODE`：后端模式，可选，支持 `generic` 或 `gemini`，默认不设置（未设置或留空时按 `model` 是否以 `gemini` 开头自动识别）
 - `GEMINI_INCLUDE_THOUGHTS`：是否在 Gemini 模式下将 `reasoning_effort` 自动转换为带 `include_thoughts=true` 的 `thinking_config`，布尔值，默认 `False`
 - `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒，默认 `1.0`
-- `KEY_THROTTLE_INTERVAL`：单 Key 两次使用之间的最小间隔（`RATE_LIMIT_PER_MODEL=true` 时按 `(Key, Model)` 独立计算；设为 `false` 时按整个 `Key` 合并计算），单位秒，默认 `6.0`
+- `KEY_THROTTLE_INTERVAL`：单 Key 两次使用之间的最小间隔（默认 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并计算；设为 `true` 时按 `(Key, Model)` 独立计算），单位秒，默认 `6.0`
 - `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `60.0`
 - `RPD_COOLDOWN_SECONDS`：触发 RPD/TPD（每日请求或 Token 限制）类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `3600.0`
 - `MAX_TPM_KEY_RETRIES`：触发 TPM/TPD 类型 `429` 时单次请求最多额外切换的 Key 次数（设为 `0` 表示遇到即立即终止），默认 `2`
 - `MAX_TRANSIENT_RETRIES`：触发 `500/502/503/504` 或上游瞬时网络故障时的最大重试次数（设为 `0` 表示不重试），默认 `3`
-- `RATE_LIMIT_PER_MODEL`：是否按 `(Key, Model)` 独立统计限流、冷却、单 Key 节流与轮询游标，布尔值，默认 `True`；对于按整个账号或免费模型池合并计算配额的供应商（如部分聚合/免费模型接口），请设为 `false`
+- `RATE_LIMIT_PER_MODEL`：是否按 `(Key, Model)` 独立统计限流、冷却、单 Key 节流与轮询游标，布尔值，默认 `False`（按整个账号/Key 合并统计，更安全）；若确认上游供应商按模型独立计算配额且不共享限流，可设为 `true`
 - `UPSTREAM_READ_TIMEOUT`：上游请求读取超时时长（涵盖首包等待与流式相邻分片间隔），单位秒，必须大于 `0`，默认 `600.0`
 - `SSE_HEARTBEAT_INTERVAL`：流式响应等待上游或分片静默时向下游发送 `: keep-alive\n\n` 心跳的间隔，单位秒，默认 `15.0`（设为 `0` 可禁用周期性心跳）
 - `STREAM_PRE_RESPONSE_WAIT`：流式请求在提前发送 `200 OK` 响应头前等待上游首包/快失败的宽限时间，单位秒，默认 `2.0`（设为 `0` 表示立即返回 `200 OK` 并进入心跳保活）

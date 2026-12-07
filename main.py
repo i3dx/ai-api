@@ -56,7 +56,7 @@ KEY_THROTTLE_INTERVAL = config.settings.KEY_THROTTLE_INTERVAL
 RPM_COOLDOWN_SECONDS = config.settings.RPM_COOLDOWN_SECONDS
 RPD_COOLDOWN_SECONDS = config.settings.RPD_COOLDOWN_SECONDS
 MAX_TPM_KEY_RETRIES = config.settings.MAX_TPM_KEY_RETRIES
-RATE_LIMIT_PER_MODEL = bool(getattr(config.settings, "RATE_LIMIT_PER_MODEL", True))
+RATE_LIMIT_PER_MODEL = bool(getattr(config.settings, "RATE_LIMIT_PER_MODEL", False))
 BASE_URL = config.settings.BASE_URL.rstrip("/")
 BACKEND_MODE = getattr(config.settings, "BACKEND_MODE", None)
 GEMINI_INCLUDE_THOUGHTS = bool(getattr(config.settings, "GEMINI_INCLUDE_THOUGHTS", False))
@@ -553,9 +553,21 @@ async def parse_json_object_body(request: Request) -> dict:
     return body
 
 
+def _is_scope_in_cooldown(api_key: str, norm_model: str) -> bool:
+    scope = (api_key, norm_model)
+    expire = key_rpm_cooldown_until.get(scope)
+    if expire is None:
+        return False
+    if time.monotonic() >= expire:
+        key_rpm_cooldown_until.pop(scope, None)
+        key_cooldown_kinds.pop(scope, None)
+        return False
+    return True
+
+
 # ===== 统一节流（单 (Key, Model) 独立等待 + 全局锁内预约发送槽位） =====
-async def enforce_throttle(api_key: str, model: str = DEFAULT_MODEL_SCOPE):
-    """在请求发送前执行节流：单 (Key, Model) 冷却不阻塞其他 Key 或其他模型，全局仅在锁内预约槽位"""
+async def enforce_throttle(api_key: str, model: str = DEFAULT_MODEL_SCOPE) -> bool:
+    """在请求发送前执行节流；若等待期间该 Key 已进入冷却则返回 False 以跳过发送。"""
     global global_last_send_time
 
     norm_model = _normalize_scope_model(model)
@@ -563,6 +575,9 @@ async def enforce_throttle(api_key: str, model: str = DEFAULT_MODEL_SCOPE):
     scope_label = _format_scope_log(model, norm_model)
     key_lock_item = _get_throttle_lock(scope)
     async with key_lock_item:
+        if _is_scope_in_cooldown(api_key, norm_model):
+            return False
+
         if KEY_THROTTLE_INTERVAL > 0 and scope in key_last_send_time:
             now = time.monotonic()
             key_wait = (key_last_send_time[scope] + KEY_THROTTLE_INTERVAL) - now
@@ -571,6 +586,8 @@ async def enforce_throttle(api_key: str, model: str = DEFAULT_MODEL_SCOPE):
                     f"Key throttle: waiting {key_wait:.2f}s for key {mask_key(api_key)} ({scope_label})"
                 )
                 await asyncio.sleep(key_wait)
+                if _is_scope_in_cooldown(api_key, norm_model):
+                    return False
 
         async with global_throttle_lock:
             now = time.monotonic()
@@ -585,8 +602,11 @@ async def enforce_throttle(api_key: str, model: str = DEFAULT_MODEL_SCOPE):
                 f"Global throttle: waiting {global_wait:.2f}s before request with key {mask_key(api_key)} ({scope_label})"
             )
             await asyncio.sleep(global_wait)
+            if _is_scope_in_cooldown(api_key, norm_model):
+                return False
 
         key_last_send_time[scope] = time.monotonic()
+        return True
 
 
 async def _pick_next_key(
@@ -599,7 +619,6 @@ async def _pick_next_key(
     now = time.monotonic()
     async with key_lock:
         cycle_iter = _get_model_key_cycle(norm_model)
-        cooled_candidates: list[tuple[str, str, float]] = []
         for _ in range(len(API_KEYS)):
             candidate = next(cycle_iter)
             if candidate in excluded_keys:
@@ -611,15 +630,6 @@ async def _pick_next_key(
                     key_rpm_cooldown_until.pop(scope, None)
                     key_cooldown_kinds.pop(scope, None)
                 return candidate
-            cooled_candidates.append((candidate, key_cooldown_kinds.get(scope, "rpm"), expire))
-
-        if cooled_candidates:
-            # 仅对处于短冷却(RPM/TPM)的候选做最快恢复兜底；若所有剩余 Key 均为长冷却(RPD/TPD)，则快速失败
-            short_candidates = [
-                item for item in cooled_candidates if item[1] not in LONG_COOLDOWN_KINDS
-            ]
-            if short_candidates:
-                return min(short_candidates, key=lambda item: item[2])[0]
     return None
 
 
@@ -857,7 +867,12 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
         client, owns_client = get_http_client()
 
         try:
-            await enforce_throttle(api_key, model=model)
+            if not await enforce_throttle(api_key, model=model):
+                logger.info(
+                    f"Key {mask_key(api_key)} ({scope_label}) entered cooldown while waiting; skipping request."
+                )
+                key_issue_tried.add(api_key)
+                continue
 
             url = f"{BASE_URL}{path}"
             headers = {
@@ -940,7 +955,13 @@ async def call_streaming_with_retry(path: str, body: dict):
         response = None
 
         try:
-            await enforce_throttle(api_key, model=model)
+            if not await enforce_throttle(api_key, model=model):
+                await _close_stream_resources(response, client, owns_client)
+                logger.info(
+                    f"Key {mask_key(api_key)} ({scope_label}) entered cooldown while waiting; skipping streaming request."
+                )
+                key_issue_tried.add(api_key)
+                continue
 
             url = f"{BASE_URL}{path}"
             request = client.build_request(
