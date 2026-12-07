@@ -8,14 +8,16 @@ from itertools import cycle
 import json
 import logging
 import math
+import random
 import re
 import secrets
 import time
 from typing import NoReturn
 
+import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 import httpx
 import uvicorn
 
@@ -58,7 +60,10 @@ RATE_LIMIT_PER_MODEL = bool(getattr(config.settings, "RATE_LIMIT_PER_MODEL", Tru
 BASE_URL = config.settings.BASE_URL.rstrip("/")
 BACKEND_MODE = getattr(config.settings, "BACKEND_MODE", None)
 GEMINI_INCLUDE_THOUGHTS = bool(getattr(config.settings, "GEMINI_INCLUDE_THOUGHTS", False))
-UPSTREAM_READ_TIMEOUT = float(getattr(config.settings, "UPSTREAM_READ_TIMEOUT", 300.0))
+UPSTREAM_READ_TIMEOUT = float(getattr(config.settings, "UPSTREAM_READ_TIMEOUT", 600.0))
+SSE_HEARTBEAT_INTERVAL = float(getattr(config.settings, "SSE_HEARTBEAT_INTERVAL", 15.0))
+STREAM_PRE_RESPONSE_WAIT = float(getattr(config.settings, "STREAM_PRE_RESPONSE_WAIT", 2.0))
+CLIENT_DISCONNECT_CHECK_INTERVAL = 0.5
 
 if not BASE_URL:
     raise RuntimeError("BASE_URL is required")
@@ -67,14 +72,21 @@ if not API_KEYS:
 
 # ===== 错误与超时配置 =====
 RETRY_TRANSIENT = {500, 502, 503, 504}  # 上游临时性故障，有限次重试
-MAX_TRANSIENT_RETRIES = 2
-TRANSIENT_RETRY_DELAY = 1.0
-UPSTREAM_TIMEOUT = httpx.Timeout(
-    connect=15.0,
-    read=UPSTREAM_READ_TIMEOUT,
-    write=30.0,
-    pool=15.0,
-)
+MAX_TRANSIENT_RETRIES = int(getattr(config.settings, "MAX_TRANSIENT_RETRIES", 3))
+TRANSIENT_RETRY_BASE_DELAY = 2.0
+TRANSIENT_RETRY_MAX_DELAY = 15.0
+
+
+def _build_upstream_timeout() -> httpx.Timeout:
+    return httpx.Timeout(
+        connect=15.0,
+        read=UPSTREAM_READ_TIMEOUT,
+        write=60.0,
+        pool=30.0,
+    )
+
+
+UPSTREAM_TIMEOUT = _build_upstream_timeout()
 UPSTREAM_LIMITS = httpx.Limits(
     max_connections=100,
     max_keepalive_connections=20,
@@ -90,10 +102,25 @@ def mask_key(api_key: str) -> str:
     return f"**********{api_key[-6:]}"
 
 
+def _sanitize_log_snippet(text: str | None, max_len: int = 240) -> str:
+    collapsed = " ".join((text or "").split())
+    if not collapsed:
+        return "<empty>"
+    if len(collapsed) <= max_len:
+        return collapsed
+    return f"{collapsed[:max_len]}..."
+
+
+def _compute_transient_retry_delay(retry_num: int) -> float:
+    exponent = max(0, retry_num - 1)
+    base = min(TRANSIENT_RETRY_MAX_DELAY, TRANSIENT_RETRY_BASE_DELAY * (2 ** exponent))
+    return round(base * random.uniform(0.8, 1.2), 2)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.http_client = httpx.AsyncClient(
-        timeout=UPSTREAM_TIMEOUT,
+        timeout=_build_upstream_timeout(),
         limits=UPSTREAM_LIMITS,
     )
     try:
@@ -119,7 +146,7 @@ def get_http_client() -> tuple[httpx.AsyncClient, bool]:
     client = getattr(app.state, "http_client", None)
     if client is not None and not client.is_closed:
         return client, False
-    return httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, limits=UPSTREAM_LIMITS), True
+    return httpx.AsyncClient(timeout=_build_upstream_timeout(), limits=UPSTREAM_LIMITS), True
 
 
 def detect_backend_mode(body: dict) -> str:
@@ -615,11 +642,12 @@ def _handle_upstream_error_response(
     if status_code == 429:
         kind = classify_429(response_text)
         retry_after_header = headers.get("retry-after") if headers else None
+        snippet = _sanitize_log_snippet(response_text)
 
         if kind == "request_too_large":
             logger.warning(
                 f"{prefix}Single request exceeds token/size limit with key {mask_key(api_key)} "
-                f"({scope_label}); stopping key rotation."
+                f"({scope_label}); stopping key rotation: {snippet}"
             )
             raise HTTPException(
                 status_code=429,
@@ -631,7 +659,7 @@ def _handle_upstream_error_response(
             retry_after_log = f" Retry-After: {retry_after_header}s." if retry_after_header else ""
             logger.warning(
                 f"{prefix}Quota/billing exhausted with key {mask_key(api_key)} ({scope_label})."
-                f"{retry_after_log} Stopping key rotation."
+                f"{retry_after_log} Stopping key rotation: {snippet}"
             )
             raise HTTPException(
                 status_code=429,
@@ -652,14 +680,14 @@ def _handle_upstream_error_response(
                 logger.warning(
                     f"{prefix}{kind.upper()} limit reached with key {mask_key(api_key)} "
                     f"({scope_label}, key-switch {next_tpm}/{MAX_TPM_KEY_RETRIES}, "
-                    f"{len(key_issue_tried)}/{len(API_KEYS)} keys tried); rotating to next key."
+                    f"{len(key_issue_tried)}/{len(API_KEYS)} keys tried); rotating to next key: {snippet}"
                 )
                 return transient_attempts, next_tpm, 0.0
 
             logger.warning(
                 f"{prefix}{kind.upper()} limit persisted with key {mask_key(api_key)} "
                 f"({scope_label}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried, "
-                f"max TPM switches={MAX_TPM_KEY_RETRIES}); stopping key rotation."
+                f"max TPM switches={MAX_TPM_KEY_RETRIES}); stopping key rotation: {snippet}"
             )
             default_cooldown = RPD_COOLDOWN_SECONDS if kind in LONG_COOLDOWN_KINDS else RPM_COOLDOWN_SECONDS
             fallback_retry_after = (
@@ -687,13 +715,13 @@ def _handle_upstream_error_response(
             key_issue_tried.add(api_key)
             logger.warning(
                 f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
-                f"({scope_label}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried)."
+                f"({scope_label}, {len(key_issue_tried)}/{len(API_KEYS)} keys tried): {snippet}"
             )
             return transient_attempts, tpm_attempts, 0.0
 
         logger.warning(
             f"{prefix}Unclassified 429 with key {mask_key(api_key)} ({scope_label}); "
-            "returning upstream response without retrying."
+            f"returning upstream response without retrying: {snippet}"
         )
         raise HTTPException(
             status_code=429,
@@ -704,10 +732,10 @@ def _handle_upstream_error_response(
     if status_code in RETRY_TRANSIENT:
         next_transient = transient_attempts + 1
         if next_transient <= MAX_TRANSIENT_RETRIES:
-            delay = TRANSIENT_RETRY_DELAY * next_transient
+            delay = _compute_transient_retry_delay(next_transient)
             logger.warning(
-                f"{prefix}HTTP {status_code} (transient, retry {next_transient}/{MAX_TRANSIENT_RETRIES}) "
-                f"with key {mask_key(api_key)}: {response_text[:200]}"
+                f"{prefix}HTTP {status_code} (transient, retry {next_transient}/{MAX_TRANSIENT_RETRIES}, "
+                f"wait {delay:.2f}s) with key {mask_key(api_key)}: {response_text[:200]}"
             )
             return next_transient, tpm_attempts, delay
 
@@ -738,6 +766,81 @@ def _raise_all_keys_exhausted(is_stream: bool, model: str = DEFAULT_MODEL_SCOPE)
     )
 
 
+async def _close_stream_resources(
+    response,
+    client: httpx.AsyncClient | None,
+    owns_client: bool,
+) -> None:
+    with anyio.CancelScope(shield=True):
+        try:
+            if response is not None:
+                await response.aclose()
+        finally:
+            if owns_client and client is not None:
+                await client.aclose()
+
+
+async def _is_request_disconnected(request: Request | None) -> bool:
+    if request is None:
+        return False
+    checker = getattr(request, "is_disconnected", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(await checker())
+    except Exception:
+        return False
+
+
+def _format_stream_error_payload(exc: object) -> dict:
+    if isinstance(exc, HTTPException):
+        return build_openai_error_payload(exc.status_code, exc.detail)
+    err_detail = str(exc) or (
+        f"read timeout after {UPSTREAM_READ_TIMEOUT:g}s"
+        if isinstance(exc, httpx.ReadTimeout)
+        else type(exc).__name__
+    )
+    status_code = 504 if isinstance(exc, httpx.ReadTimeout) else 502
+    return build_openai_error_payload(status_code, f"Streaming interrupted: {err_detail}")
+
+
+async def _run_with_disconnect_cancel(request: Request | None, coro):
+    checker = getattr(request, "is_disconnected", None) if request is not None else None
+    if not callable(checker):
+        return await coro
+
+    task = asyncio.create_task(coro)
+    cancelled_for_disconnect = False
+
+    async def watch() -> None:
+        nonlocal cancelled_for_disconnect
+        while not task.done():
+            if await _is_request_disconnected(request):
+                cancelled_for_disconnect = True
+                if not task.done():
+                    task.cancel()
+                return
+            await asyncio.sleep(CLIENT_DISCONNECT_CHECK_INTERVAL)
+
+    watcher = asyncio.create_task(watch())
+    try:
+        return await task
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+        with anyio.CancelScope(shield=True):
+            await asyncio.gather(task, return_exceptions=True)
+        if cancelled_for_disconnect:
+            logger.info("Client disconnected early, aborted upstream request")
+            return Response(status_code=499)
+        raise
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+        with anyio.CancelScope(shield=True):
+            await asyncio.gather(watcher, return_exceptions=True)
+
+
 # ===== 非流式请求的重试处理 =====
 async def call_with_retry(path: str, body: dict | None = None, method: str = "POST"):
     """非流式请求：透传 body 到上游 API，自动轮询 Key 并重试"""
@@ -761,10 +864,11 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             }
+            req_timeout = _build_upstream_timeout()
             if method.upper() == "GET":
-                response = await client.get(url, headers=headers)
+                response = await client.get(url, headers=headers, timeout=req_timeout)
             else:
-                response = await client.post(url, json=body, headers=headers)
+                response = await client.post(url, json=body, headers=headers, timeout=req_timeout)
 
             if response.status_code == 200:
                 logger.info(f"Request successful with key {mask_key(api_key)} ({scope_label})")
@@ -794,6 +898,9 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
         except HTTPException:
             raise
 
+        except asyncio.CancelledError:
+            raise
+
         except httpx.ReadTimeout as e:
             timeout_detail = str(e) or f"read timeout after {UPSTREAM_READ_TIMEOUT:g}s"
             logger.error(
@@ -806,11 +913,12 @@ async def call_with_retry(path: str, body: dict | None = None, method: str = "PO
             logger.error(f"Unexpected error with key {mask_key(api_key)}: {str(e)}")
             if transient_attempts > MAX_TRANSIENT_RETRIES:
                 raise HTTPException(status_code=502, detail=f"Upstream request failed: {str(e)}")
-            await asyncio.sleep(TRANSIENT_RETRY_DELAY * transient_attempts)
+            await asyncio.sleep(_compute_transient_retry_delay(transient_attempts))
 
         finally:
             if owns_client:
-                await client.aclose()
+                with anyio.CancelScope(shield=True):
+                    await client.aclose()
 
     _raise_all_keys_exhausted(is_stream=False, model=model)
 
@@ -843,6 +951,7 @@ async def call_streaming_with_retry(path: str, body: dict):
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
+                timeout=_build_upstream_timeout(),
             )
             response = await client.send(request, stream=True)
 
@@ -853,11 +962,9 @@ async def call_streaming_with_retry(path: str, body: dict):
             status_code = response.status_code
             resp_headers = response.headers
             error_body = await response.aread()
-            await response.aclose()
+            await _close_stream_resources(response, client, owns_client)
             response = None
-            if owns_client:
-                await client.aclose()
-                owns_client = False
+            owns_client = False
 
             transient_attempts, tpm_attempts, delay = _handle_upstream_error_response(
                 status_code,
@@ -874,17 +981,11 @@ async def call_streaming_with_retry(path: str, body: dict):
                 await asyncio.sleep(delay)
 
         except HTTPException:
-            if response is not None:
-                await response.aclose()
-            if owns_client:
-                await client.aclose()
+            await _close_stream_resources(response, client, owns_client)
             raise
 
         except httpx.ReadTimeout as e:
-            if response is not None:
-                await response.aclose()
-            if owns_client:
-                await client.aclose()
+            await _close_stream_resources(response, client, owns_client)
             timeout_detail = str(e) or f"read timeout after {UPSTREAM_READ_TIMEOUT:g}s"
             logger.error(
                 f"[Stream] Upstream read timeout ({UPSTREAM_READ_TIMEOUT:g}s) with key {mask_key(api_key)}: {timeout_detail}"
@@ -892,30 +993,414 @@ async def call_streaming_with_retry(path: str, body: dict):
             raise HTTPException(status_code=504, detail=f"Upstream streaming request timed out: {timeout_detail}")
 
         except asyncio.CancelledError:
-            if response is not None:
-                await response.aclose()
-            if owns_client:
-                await client.aclose()
+            await _close_stream_resources(response, client, owns_client)
             raise
 
         except Exception as e:
-            if response is not None:
-                await response.aclose()
-            if owns_client:
-                await client.aclose()
+            await _close_stream_resources(response, client, owns_client)
             transient_attempts += 1
             logger.error(f"Unexpected streaming error with key {mask_key(api_key)}: {str(e)}")
             if transient_attempts > MAX_TRANSIENT_RETRIES:
                 raise HTTPException(status_code=502, detail=f"Upstream streaming request failed: {str(e)}")
-            await asyncio.sleep(TRANSIENT_RETRY_DELAY * transient_attempts)
+            await asyncio.sleep(_compute_transient_retry_delay(transient_attempts))
 
     _raise_all_keys_exhausted(is_stream=True, model=model)
 
 
+async def _stream_chat_completion_response(request: Request, body: dict, is_gemini: bool) -> Response:
+    queue: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
+
+    async def upstream_runner() -> None:
+        pre_stream_transient_attempts = 0
+        has_emitted_data = False
+
+        while True:
+            response = None
+            client = None
+            owns_client = False
+            used_api_key: str | None = None
+            pending_tool_calls: dict[tuple[int, int], dict] = {}
+            stream_state: dict = {}
+            event_lines: list[str] = []
+
+            try:
+                response, client, owns_client, used_api_key = await call_streaming_with_retry(
+                    "/chat/completions", body
+                )
+
+                async for line in response.aiter_lines():
+                    if line:
+                        if is_gemini:
+                            line = process_stream_line_for_gemini(
+                                line, pending_tool_calls, stream_state
+                            )
+                        elif line.startswith("data:") and line[5:].strip() == "[DONE]":
+                            stream_state["saw_done"] = True
+                        event_lines.append(line)
+                    elif event_lines:
+                        if any(not item.startswith(":") for item in event_lines):
+                            has_emitted_data = True
+                        await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                        event_lines.clear()
+
+                if event_lines:
+                    if any(not item.startswith(":") for item in event_lines):
+                        has_emitted_data = True
+                    await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                    event_lines.clear()
+
+                if is_gemini:
+                    if stream_state.get("normalized_index") or stream_state.get("normalized_finish_reason"):
+                        logger.info(
+                            "Normalized Gemini stream tool_calls "
+                            f"(index={bool(stream_state.get('normalized_index'))}, "
+                            f"finish_reason={bool(stream_state.get('normalized_finish_reason'))})"
+                        )
+                    usage_summary = stream_state.get("usage_summary")
+                    if usage_summary:
+                        logger.info(
+                            "Gemini stream usage "
+                            f"(prompt={usage_summary['prompt_tokens']}, "
+                            f"completion={usage_summary['completion_tokens']}, "
+                            f"reasoning={usage_summary['reasoning_tokens']}, "
+                            f"total={usage_summary['total_tokens']}, "
+                            f"inferred={usage_summary['inferred']})"
+                        )
+                    if (
+                        not stream_state.get("saw_content")
+                        and not stream_state.get("saw_tool_calls")
+                    ):
+                        logger.warning(
+                            "Gemini stream finished with empty content and no tool_calls "
+                            f"(finish_reasons={stream_state.get('finish_reasons', [])})"
+                        )
+
+                logger.info(f"Streaming completely finished with key {mask_key(used_api_key)}")
+                await queue.put(("eof", bool(stream_state.get("saw_done"))))
+                return
+
+            except asyncio.CancelledError:
+                if is_gemini and used_api_key is not None:
+                    if stream_state.get("normalized_index") or stream_state.get("normalized_finish_reason"):
+                        logger.info(
+                            "Normalized Gemini stream tool_calls "
+                            f"(index={bool(stream_state.get('normalized_index'))}, "
+                            f"finish_reason={bool(stream_state.get('normalized_finish_reason'))})"
+                        )
+                    usage_summary = stream_state.get("usage_summary")
+                    if usage_summary:
+                        logger.info(
+                            "Gemini stream usage "
+                            f"(prompt={usage_summary['prompt_tokens']}, "
+                            f"completion={usage_summary['completion_tokens']}, "
+                            f"reasoning={usage_summary['reasoning_tokens']}, "
+                            f"total={usage_summary['total_tokens']}, "
+                            f"inferred={usage_summary['inferred']})"
+                        )
+                if used_api_key is not None:
+                    logger.info(
+                        f"Client disconnected early, aborted upstream request (key={mask_key(used_api_key)})"
+                    )
+                else:
+                    logger.info("Client disconnected early, aborted upstream request")
+                raise
+
+            except HTTPException as exc:
+                await queue.put(("error", exc))
+                return
+
+            except httpx.ReadTimeout as exc:
+                timeout_detail = str(exc) or f"read timeout after {UPSTREAM_READ_TIMEOUT:g}s"
+                key_info = f" with key {mask_key(used_api_key)}" if used_api_key else ""
+                logger.error(
+                    f"[Stream] Upstream read timeout ({UPSTREAM_READ_TIMEOUT:g}s){key_info}: {timeout_detail}"
+                )
+                if event_lines:
+                    await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                    event_lines.clear()
+                if has_emitted_data:
+                    await queue.put(("error", exc))
+                else:
+                    await queue.put(
+                        (
+                            "error",
+                            HTTPException(
+                                status_code=504,
+                                detail=f"Upstream streaming request timed out: {timeout_detail}",
+                            ),
+                        )
+                    )
+                return
+
+            except httpx.TransportError as exc:
+                if not has_emitted_data and pre_stream_transient_attempts < MAX_TRANSIENT_RETRIES:
+                    pre_stream_transient_attempts += 1
+                    delay = _compute_transient_retry_delay(pre_stream_transient_attempts)
+                    key_info = f" with key {mask_key(used_api_key)}" if used_api_key else ""
+                    logger.warning(
+                        f"[Stream] Pre-chunk transport error "
+                        f"(retry {pre_stream_transient_attempts}/{MAX_TRANSIENT_RETRIES}, wait {delay:.2f}s)"
+                        f"{key_info}: {exc}"
+                    )
+                    await _close_stream_resources(response, client, owns_client)
+                    response = None
+                    client = None
+                    owns_client = False
+                    await asyncio.sleep(delay)
+                    continue
+
+                err_detail = str(exc) or type(exc).__name__
+                logger.error(f"Error during streaming: {err_detail}")
+                if event_lines:
+                    await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                    event_lines.clear()
+                if has_emitted_data:
+                    await queue.put(("error", exc))
+                else:
+                    await queue.put(
+                        (
+                            "error",
+                            HTTPException(
+                                status_code=502,
+                                detail=f"Upstream streaming request failed: {err_detail}",
+                            ),
+                        )
+                    )
+                return
+
+            except Exception as exc:
+                err_detail = str(exc) or type(exc).__name__
+                logger.error(f"Error during streaming: {err_detail}")
+                if event_lines:
+                    await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                    event_lines.clear()
+                await queue.put(("error", exc))
+                return
+
+            finally:
+                await _close_stream_resources(response, client, owns_client)
+
+    upstream_task = asyncio.create_task(upstream_runner())
+    upstream_cancel_requested = False
+    disconnected_by_watch = False
+
+    def cancel_upstream() -> None:
+        nonlocal upstream_cancel_requested
+        if not upstream_cancel_requested and not upstream_task.done():
+            upstream_cancel_requested = True
+            upstream_task.cancel()
+
+    has_disconnect_checker = callable(getattr(request, "is_disconnected", None))
+
+    async def watch_client_disconnect() -> None:
+        nonlocal disconnected_by_watch
+        while not upstream_task.done():
+            if await _is_request_disconnected(request):
+                disconnected_by_watch = True
+                cancel_upstream()
+                return
+            await asyncio.sleep(CLIENT_DISCONNECT_CHECK_INTERVAL)
+
+    disconnect_task = (
+        asyncio.create_task(watch_client_disconnect()) if has_disconnect_checker else None
+    )
+
+    heartbeat_interval = max(0.0, float(SSE_HEARTBEAT_INTERVAL))
+    pre_wait = max(0.0, float(STREAM_PRE_RESPONSE_WAIT))
+    if heartbeat_interval > 0:
+        pre_wait = min(pre_wait, heartbeat_interval)
+
+    get_task: asyncio.Task[tuple[str, object]] | None = None
+    initial_item: tuple[str, object] | None = None
+    send_initial_keepalive = False
+
+    if pre_wait > 0:
+        get_task = asyncio.create_task(queue.get())
+        deadline = time.monotonic() + pre_wait
+        done: set[asyncio.Task] = set()
+        try:
+            while True:
+                wait_tasks: set[asyncio.Task] = {get_task}
+                if disconnect_task is not None and not disconnect_task.done():
+                    wait_tasks.add(disconnect_task)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    done = set()
+                    break
+                done, _ = await asyncio.wait(
+                    wait_tasks,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
+                    break
+                if get_task in done:
+                    break
+                if disconnect_task is not None and disconnect_task in done:
+                    continue
+                break
+        except BaseException:
+            cancel_upstream()
+            if disconnect_task is not None and not disconnect_task.done():
+                disconnect_task.cancel()
+            if not get_task.done():
+                get_task.cancel()
+            with anyio.CancelScope(shield=True):
+                abort_tasks: list[asyncio.Task] = [upstream_task, get_task]
+                if disconnect_task is not None:
+                    abort_tasks.append(disconnect_task)
+                await asyncio.gather(*abort_tasks, return_exceptions=True)
+            raise
+
+        if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
+            cancel_upstream()
+            if not get_task.done():
+                get_task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(upstream_task, get_task, disconnect_task, return_exceptions=True)
+            return Response(status_code=499)
+
+        if get_task in done:
+            initial_item = get_task.result()
+            get_task = None
+            if initial_item[0] == "error":
+                err = initial_item[1]
+                if disconnect_task is not None and not disconnect_task.done():
+                    disconnect_task.cancel()
+                with anyio.CancelScope(shield=True):
+                    err_tasks: list[asyncio.Task] = [upstream_task]
+                    if disconnect_task is not None:
+                        err_tasks.append(disconnect_task)
+                    await asyncio.gather(*err_tasks, return_exceptions=True)
+                if isinstance(err, HTTPException):
+                    raise err
+                logger.error(f"Streaming setup error: {err}")
+                raise HTTPException(status_code=500, detail="Unexpected streaming error.")
+        else:
+            send_initial_keepalive = heartbeat_interval > 0
+    else:
+        send_initial_keepalive = heartbeat_interval > 0
+
+    async def generate():
+        nonlocal get_task
+        client_disconnected = False
+        saw_done_sent = False
+        try:
+            if send_initial_keepalive:
+                if await _is_request_disconnected(request):
+                    client_disconnected = True
+                    cancel_upstream()
+                    return
+                yield ": keep-alive\n\n"
+
+            if initial_item is not None:
+                kind, payload = initial_item
+                if kind == "eof":
+                    saw_done_sent = bool(payload)
+                    return
+                if kind == "error":
+                    err_payload = _format_stream_error_payload(payload)
+                    yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                    return
+                yield payload
+
+            next_heartbeat_at = (
+                time.monotonic() + heartbeat_interval if heartbeat_interval > 0 else None
+            )
+            while True:
+                if disconnected_by_watch:
+                    client_disconnected = True
+                    cancel_upstream()
+                    break
+
+                if get_task is None:
+                    get_task = asyncio.create_task(queue.get())
+
+                wait_tasks_inner: set[asyncio.Task] = {get_task}
+                if disconnect_task is not None and not disconnect_task.done():
+                    wait_tasks_inner.add(disconnect_task)
+
+                timeout = (
+                    max(0.0, next_heartbeat_at - time.monotonic())
+                    if next_heartbeat_at is not None
+                    else None
+                )
+                done, _ = await asyncio.wait(
+                    wait_tasks_inner,
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
+                    client_disconnected = True
+                    cancel_upstream()
+                    break
+
+                if get_task in done:
+                    kind, payload = get_task.result()
+                    get_task = None
+
+                    if kind == "eof":
+                        saw_done_sent = bool(payload)
+                        break
+                    if kind == "error":
+                        err_payload = _format_stream_error_payload(payload)
+                        yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                        break
+                    yield payload
+                    if heartbeat_interval > 0:
+                        next_heartbeat_at = time.monotonic() + heartbeat_interval
+                    continue
+
+                if disconnect_task is not None and disconnect_task in done:
+                    continue
+
+                if await _is_request_disconnected(request):
+                    client_disconnected = True
+                    cancel_upstream()
+                    break
+                if heartbeat_interval > 0:
+                    yield ": keep-alive\n\n"
+                    next_heartbeat_at = time.monotonic() + heartbeat_interval
+
+        except (GeneratorExit, asyncio.CancelledError):
+            client_disconnected = True
+            cancel_upstream()
+            raise
+        finally:
+            if disconnect_task is not None and not disconnect_task.done():
+                disconnect_task.cancel()
+            if get_task is not None and not get_task.done():
+                get_task.cancel()
+            cancel_upstream()
+            with anyio.CancelScope(shield=True):
+                cleanup_tasks: list[asyncio.Task] = [upstream_task]
+                if get_task is not None:
+                    cleanup_tasks.append(get_task)
+                if disconnect_task is not None:
+                    cleanup_tasks.append(disconnect_task)
+                await asyncio.gather(*cleanup_tasks, return_exceptions=True)
+
+            if not client_disconnected and not saw_done_sent:
+                try:
+                    yield "data: [DONE]\n\n"
+                except (GeneratorExit, asyncio.CancelledError):
+                    client_disconnected = True
+
+    return StreamingResponse(
+        content=generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 # ===== 模型列表 =====
 @app.get("/v1/models")
-async def list_models(_: str = Depends(verify_authorization)):
-    return await call_with_retry("/models", method="GET")
+async def list_models(request: Request, _: str = Depends(verify_authorization)):
+    return await _run_with_disconnect_cancel(request, call_with_retry("/models", method="GET"))
 
 
 # ===== Chat Completions（透传模式） =====
@@ -934,104 +1419,13 @@ async def chat_completion(request: Request, _: str = Depends(verify_authorizatio
     body = prepare_chat_body(body)
 
     if is_stream:
-        try:
-            response, client, owns_client, used_api_key = await call_streaming_with_retry(
-                "/chat/completions", body
-            )
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(f"Streaming setup error: {str(e)}")
-            raise HTTPException(status_code=500, detail="Unexpected streaming error.")
+        return await _stream_chat_completion_response(request, body, is_gemini)
 
-        async def generate():
-            pending_tool_calls: dict[tuple[int, int], dict] = {}
-            stream_state: dict = {}
-            event_lines: list[str] = []
-            client_disconnected = False
-            try:
-                async for line in response.aiter_lines():
-                    if line:
-                        if is_gemini:
-                            line = process_stream_line_for_gemini(
-                                line, pending_tool_calls, stream_state
-                            )
-                        elif line.startswith("data:") and line[5:].strip() == "[DONE]":
-                            stream_state["saw_done"] = True
-                        event_lines.append(line)
-                    elif event_lines:
-                        yield "\n".join(event_lines) + "\n\n"
-                        event_lines.clear()
-
-                if event_lines:
-                    yield "\n".join(event_lines) + "\n\n"
-                    event_lines.clear()
-            except (GeneratorExit, asyncio.CancelledError):
-                client_disconnected = True
-                logger.info(f"Streaming client disconnected with key {mask_key(used_api_key)}")
-                raise
-            except Exception as e:
-                err_detail = str(e) or (
-                    f"read timeout after {UPSTREAM_READ_TIMEOUT:g}s"
-                    if isinstance(e, httpx.ReadTimeout)
-                    else type(e).__name__
-                )
-                logger.error(f"Error during streaming: {err_detail}")
-                if event_lines:
-                    yield "\n".join(event_lines) + "\n\n"
-                    event_lines.clear()
-                err_payload = build_openai_error_payload(502, f"Streaming interrupted: {err_detail}")
-                yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
-            finally:
-                try:
-                    if not client_disconnected and not stream_state.get("saw_done"):
-                        yield "data: [DONE]\n\n"
-                except (GeneratorExit, asyncio.CancelledError):
-                    client_disconnected = True
-                finally:
-                    if is_gemini:
-                        if stream_state.get("normalized_index") or stream_state.get("normalized_finish_reason"):
-                            logger.info(
-                                "Normalized Gemini stream tool_calls "
-                                f"(index={bool(stream_state.get('normalized_index'))}, "
-                                f"finish_reason={bool(stream_state.get('normalized_finish_reason'))})"
-                            )
-                        usage_summary = stream_state.get("usage_summary")
-                        if usage_summary:
-                            logger.info(
-                                "Gemini stream usage "
-                                f"(prompt={usage_summary['prompt_tokens']}, "
-                                f"completion={usage_summary['completion_tokens']}, "
-                                f"reasoning={usage_summary['reasoning_tokens']}, "
-                                f"total={usage_summary['total_tokens']}, "
-                                f"inferred={usage_summary['inferred']})"
-                            )
-                        if (
-                            not client_disconnected
-                            and not stream_state.get("saw_content")
-                            and not stream_state.get("saw_tool_calls")
-                        ):
-                            logger.warning(
-                                "Gemini stream finished with empty content and no tool_calls "
-                                f"(finish_reasons={stream_state.get('finish_reasons', [])})"
-                            )
-                    logger.info(f"Streaming completely finished with key {mask_key(used_api_key)}")
-                    try:
-                        await response.aclose()
-                    finally:
-                        if owns_client:
-                            await client.aclose()
-
-        return StreamingResponse(
-            content=generate(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    result = await call_with_retry("/chat/completions", body)
+    result = await _run_with_disconnect_cancel(
+        request, call_with_retry("/chat/completions", body)
+    )
+    if isinstance(result, Response):
+        return result
     if is_gemini and isinstance(result, dict):
         normalize_and_cache_gemini_response(result)
     return result
@@ -1041,7 +1435,7 @@ async def chat_completion(request: Request, _: str = Depends(verify_authorizatio
 @app.post("/v1/embeddings")
 async def embedding(request: Request, _: str = Depends(verify_authorization)):
     body = await parse_json_object_body(request)
-    return await call_with_retry("/embeddings", body)
+    return await _run_with_disconnect_cancel(request, call_with_retry("/embeddings", body))
 
 
 # ===== 健康检查（无需鉴权） =====

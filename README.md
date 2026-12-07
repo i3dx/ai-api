@@ -45,10 +45,16 @@
   - `RPD`（每日请求数超限，如 Gemini `RequestsPerDay`）：标记当前 `(Key, Model)` 长冷却（优先参考上游 `Retry-After`，否则使用 `RPD_COOLDOWN_SECONDS`），自动切换到下一个 Key 轮询；若某模型下所有 Key 均处于 RPD/TPD 长冷却中，则直接对该模型快速返回 `429` 与 `Retry-After`，避免反复探活刷新冷却时间
   - `TPM` / `TPD`（分钟/每日 Token 累计超限）：标记当前 `(Key, Model)` 冷却（TPM 用短冷却、TPD 用长冷却），并在 `MAX_TPM_KEY_RETRIES`（默认 `2` 次）上限内尝试切换跨项目 Key；超过切换上限则停止继续轮询，防止触发未知账号级风控或重复打爆全部 Key
   - `request_too_large`（单次请求体超过上限，如 `Requested > Limit`）、`quota_exhausted`（账单/硬配额耗尽）或无法分类的 `429`：立即停止轮询，将上游错误透传返回给下游
-- `500`、`502`、`503`、`504` 及上游网络/连接异常：认为属于临时故障，采用递增退避（`1s`、`2s`）最多重试 `2` 次
+- `500`、`502`、`503`、`504` 及上游网络/连接异常：认为属于临时故障，采用带随机抖动的轻度指数退避（基准 `2s`、上限 `15s`、`±20%` 抖动）最多重试 `MAX_TRANSIENT_RETRIES`（默认 `3`）次
 - `401`、`403`、`408` 等非临时性客户端/鉴权错误：直接透传返回，不再重试或换 Key
 
-上游请求默认超时配置为：连接 `15s`、读取 `300s`（可通过 `UPSTREAM_READ_TIMEOUT` 调整）、写入 `30s`、连接池 `15s`；若发生读取超时，服务会直接返回 `504`。
+上游请求默认超时配置为：连接 `15s`、读取 `600s`（可通过 `UPSTREAM_READ_TIMEOUT` 调整）、写入 `60s`、连接池 `30s`；若发生读取超时，服务会直接返回 `504`（若流式响应已发出 `200 OK` 头，则在流内返回 OpenAI 格式 `504` 错误事件）。
+
+对于流式请求，代理还内置长连接保活与下游断连回收机制：
+
+- 若上游在 `STREAM_PRE_RESPONSE_WAIT`（默认 `2s`）内完成首包或快速失败，代理仍返回真实 HTTP 状态码与 `Retry-After`；若超过该窗口上游仍在思考或重试等待，则立即发送 `200 OK` 并每 `SSE_HEARTBEAT_INTERVAL`（默认 `15s`）推送标准 SSE 注释心跳 `: keep-alive\n\n`，防止 Nginx / 客户端空闲断连
+- 在 `200 OK` 发出后、首个业务 `data:` 分片发出前，仍会在网关内部透明换 Key / 重试瞬时故障；若所有重试均失败，则在流内下发标准 OpenAI 错误事件与 `data: [DONE]`
+- 全程并发监听下游连接状态（包括等待首包期间与流式传输期间），一旦检测到客户端主动断开，立即取消上游请求 Task 并关闭连接，避免上游长考或配额浪费（非流式请求在等待期间也会联动取消）
 
 ## 兼容后端
 
@@ -100,8 +106,11 @@ KEY_THROTTLE_INTERVAL=6.0
 RPM_COOLDOWN_SECONDS=60.0
 RPD_COOLDOWN_SECONDS=3600.0
 MAX_TPM_KEY_RETRIES=2
+MAX_TRANSIENT_RETRIES=3
 RATE_LIMIT_PER_MODEL=true
-UPSTREAM_READ_TIMEOUT=300.0
+UPSTREAM_READ_TIMEOUT=600.0
+SSE_HEARTBEAT_INTERVAL=15.0
+STREAM_PRE_RESPONSE_WAIT=2.0
 ```
 
 配置项说明：
@@ -116,8 +125,11 @@ UPSTREAM_READ_TIMEOUT=300.0
 - `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `60.0`
 - `RPD_COOLDOWN_SECONDS`：触发 RPD/TPD（每日请求或 Token 限制）类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `3600.0`
 - `MAX_TPM_KEY_RETRIES`：触发 TPM/TPD 类型 `429` 时单次请求最多额外切换的 Key 次数（设为 `0` 表示遇到即立即终止），默认 `2`
+- `MAX_TRANSIENT_RETRIES`：触发 `500/502/503/504` 或上游瞬时网络故障时的最大重试次数（设为 `0` 表示不重试），默认 `3`
 - `RATE_LIMIT_PER_MODEL`：是否按 `(Key, Model)` 独立统计限流、冷却、单 Key 节流与轮询游标，布尔值，默认 `True`；对于按整个账号或免费模型池合并计算配额的供应商（如部分聚合/免费模型接口），请设为 `false`
-- `UPSTREAM_READ_TIMEOUT`：上游请求读取超时时长（涵盖首包等待与流式相邻分片间隔），单位秒，必须大于 `0`，默认 `300.0`
+- `UPSTREAM_READ_TIMEOUT`：上游请求读取超时时长（涵盖首包等待与流式相邻分片间隔），单位秒，必须大于 `0`，默认 `600.0`
+- `SSE_HEARTBEAT_INTERVAL`：流式响应等待上游或分片静默时向下游发送 `: keep-alive\n\n` 心跳的间隔，单位秒，默认 `15.0`（设为 `0` 可禁用周期性心跳）
+- `STREAM_PRE_RESPONSE_WAIT`：流式请求在提前发送 `200 OK` 响应头前等待上游首包/快失败的宽限时间，单位秒，默认 `2.0`（设为 `0` 表示立即返回 `200 OK` 并进入心跳保活）
 - `ENV_FILE`：可选，用于指定另一个环境文件路径，默认 `.env`
 
 ### 3. 本地运行

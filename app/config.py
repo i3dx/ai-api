@@ -31,8 +31,11 @@ class Settings(BaseSettings):
     RPM_COOLDOWN_SECONDS: float = 60.0     # RPM 429 触发后该 key 的冷却时长（秒）
     RPD_COOLDOWN_SECONDS: float = 3600.0   # RPD 429 触发后该 key 的冷却时长（秒）
     MAX_TPM_KEY_RETRIES: int = 2           # TPM/TPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
+    MAX_TRANSIENT_RETRIES: int = 3         # 500/502/503/504 与瞬时网络故障的最大重试次数（0 表示不重试）
     RATE_LIMIT_PER_MODEL: bool = True      # 是否按 (Key, Model) 独立统计限频、冷却与轮询；设为 false 时按整个 Key 合并统计
-    UPSTREAM_READ_TIMEOUT: float = 300.0   # 上游读取超时时长（秒）
+    UPSTREAM_READ_TIMEOUT: float = 600.0   # 上游读取超时时长（秒）
+    SSE_HEARTBEAT_INTERVAL: float = 15.0   # 流式等待/保活 SSE 心跳间隔（秒，0 表示禁用）
+    STREAM_PRE_RESPONSE_WAIT: float = 2.0  # 流式发送首帧响应头前的宽限等待时长（秒，0 表示立即进入流式心跳）
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -75,6 +78,8 @@ class Settings(BaseSettings):
         "KEY_THROTTLE_INTERVAL",
         "RPM_COOLDOWN_SECONDS",
         "RPD_COOLDOWN_SECONDS",
+        "SSE_HEARTBEAT_INTERVAL",
+        "STREAM_PRE_RESPONSE_WAIT",
     )
     @classmethod
     def validate_non_negative_interval(cls, value: float) -> float:
@@ -83,11 +88,11 @@ class Settings(BaseSettings):
         return value
 
 
-    @field_validator("MAX_TPM_KEY_RETRIES")
+    @field_validator("MAX_TPM_KEY_RETRIES", "MAX_TRANSIENT_RETRIES")
     @classmethod
     def validate_non_negative_retries(cls, value: int) -> int:
         if value < 0:
-            raise ValueError("MAX_TPM_KEY_RETRIES must be >= 0")
+            raise ValueError("Retry count must be >= 0")
         return value
 
     @field_validator("UPSTREAM_READ_TIMEOUT")
