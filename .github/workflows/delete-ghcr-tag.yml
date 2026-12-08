@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '要删除的标签（例如 v2026.12.08）'
+        description: '要删除的标签（例如 v2008.08.08）'
         required: true
         type: string
       dry_run:
-        description: '试运行模式（勾选后仅查询不删除）'
+        description: '试运行模式（勾选后仅查询详情，不执行删除）'
         required: false
         default: true
         type: boolean
@@ -19,7 +19,7 @@ jobs:
     permissions:
       packages: write
     steps:
-      - name: Delete package version by tag
+      - name: Find and delete package version by tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
@@ -27,21 +27,40 @@ jobs:
           TAG: ${{ inputs.tag }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          # GHCR 包名强制小写，自动转换
+          # GHCR 包名强制小写
           PACKAGE="${REPO_NAME,,}"
 
-          # 查找包含该标签的版本 ID
-          VERSION_ID=$(gh api --paginate "/users/${OWNER}/packages/container/${PACKAGE}/versions" \
-            --jq ".[] | select(.metadata.container.tags[]? == \"${TAG}\") | .id")
+          # 查找包含该标签的完整版本信息
+          MATCHES=$(gh api --paginate "/users/${OWNER}/packages/container/${PACKAGE}/versions" \
+            --jq ".[] | select(.metadata.container.tags[]? == \"${TAG}\")")
 
-          if [ -n "$VERSION_ID" ]; then
-            if [ "$DRY_RUN" = "true" ]; then
-              echo "[Dry Run] 在包 ${PACKAGE} 中找到标签 ${TAG} (ID: ${VERSION_ID})，未执行删除。"
-            else
-              gh api -X DELETE "/users/${OWNER}/packages/container/${PACKAGE}/versions/${VERSION_ID}"
-              echo "已成功删除 ${PACKAGE}:${TAG} (ID: ${VERSION_ID})"
-            fi
-          else
-            echo "在包 ${PACKAGE} 中未找到标签 ${TAG}"
+          if [ -z "$MATCHES" ]; then
+            echo "❌ 在包 ${PACKAGE} 中未找到标签 ${TAG}"
             exit 1
+          fi
+
+          # 1. 在日志中打印详细信息
+          echo "=== 找到以下关联镜像 ==="
+          echo "$MATCHES" | jq -r '"Version ID : \(.id)\nDigest     : \(.name)\n所有关联标签: \(.metadata.container.tags | join(", "))\n创建时间   : \(.created_at)\n更新时间   : \(.updated_at)\n页面链接   : \(.html_url)\n------------------------"'
+
+          # 2. 在 Action Summary 页面生成直观的核对表格
+          {
+            echo "### 🔍 匹配结果：\`${PACKAGE}:${TAG}\`"
+            echo ""
+            echo "| Version ID | Digest (SHA256) | 所有关联标签 | 创建时间 |"
+            echo "| :--- | :--- | :--- | :--- |"
+            echo "$MATCHES" | jq -r '"| [\(.id)](\(.html_url)) | `\(.name)` | `\(.metadata.container.tags | join("`, `"))` | \(.created_at) |"'
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 3. 判断是否执行删除
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "⚠️ [Dry Run] 当前为试运行模式，未执行删除。请核对上方信息无误后，取消勾选 dry_run 重新运行。"
+            echo "> ⚠️ **Dry Run 模式**：未执行实际删除。核对无误后请取消勾选 \`dry_run\` 重新运行。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            for VERSION_ID in $(echo "$MATCHES" | jq -r '.id'); do
+              gh api -X DELETE "/users/${OWNER}/packages/container/${PACKAGE}/versions/${VERSION_ID}"
+              echo "✅ 已成功删除 Version ID: ${VERSION_ID}"
+            done
+            echo "> ✅ **已执行删除**" >> "$GITHUB_STEP_SUMMARY"
           fi
