@@ -1,0 +1,48 @@
+name: Delete GHCR Tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: '包名（例如 my-app，若含斜杠需用 %2F 替代）'
+        required: true
+        type: string
+      tag:
+        description: '要删除的标签（例如 v2026.12.08）'
+        required: true
+        type: string
+      dry_run:
+        description: '试运行模式（勾选后仅查询不删除）'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  delete-tag:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Delete package version by tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: ${{ inputs.package }}
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          # 查找包含该标签的版本 ID
+          VERSION_ID=$(gh api --paginate "/users/${OWNER}/packages/container/${PACKAGE}/versions" \
+            --jq ".[] | select(.metadata.container.tags[]? == \"${TAG}\") | .id")
+
+          if [ -n "$VERSION_ID" ]; then
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "[Dry Run] 已找到标签 ${TAG} (ID: ${VERSION_ID})，当前为试运行模式，未执行删除。"
+            else
+              gh api -X DELETE "/users/${OWNER}/packages/container/${PACKAGE}/versions/${VERSION_ID}"
+              echo "已成功删除标签 ${TAG} (ID: ${VERSION_ID})"
+            fi
+          else
+            echo "未找到标签 ${TAG}"
+            exit 1
+          fi
