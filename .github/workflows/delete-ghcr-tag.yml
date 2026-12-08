@@ -1,0 +1,95 @@
+name: Delete GHCR Tag (With Children)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要删除的标签（例如 v2026.12.07）'
+        required: true
+        type: string
+      dry_run:
+        description: '试运行模式（勾选后仅列出主标签及所有关联子镜像，不删除）'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  delete-tag:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Find and delete tag with all associated manifests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          OWNER_LOWER="${OWNER,,}"
+          PACKAGE="${REPO_NAME,,}"
+          IMAGE="ghcr.io/${OWNER_LOWER}/${PACKAGE}:${TAG}"
+
+          # 1. 拉取该包的所有版本列表保存到本地，避免重复请求 API
+          gh api --paginate "/users/${OWNER}/packages/container/${PACKAGE}/versions" | jq -s 'add' > all_versions.json
+
+          # 2. 找到主标签对应的版本信息
+          MAIN_VERSION=$(jq -c --arg tag "$TAG" '.[] | select(.metadata.container.tags[]? == $tag)' all_versions.json)
+          if [ -z "$MAIN_VERSION" ]; then
+            echo "❌ 在包 ${PACKAGE} 中未找到标签 ${TAG}"
+            exit 1
+          fi
+          MAIN_DIGEST=$(echo "$MAIN_VERSION" | jq -r '.name')
+
+          # 3. 通过 OCI Registry 读取底层清单，提取所有关联的子 sha256
+          RAW_MANIFEST=$(docker buildx imagetools inspect --raw "$IMAGE")
+          CHILD_DIGESTS=$(echo "$RAW_MANIFEST" | jq -r '.manifests[]?.digest // empty')
+
+          # 合并主 Digest 和所有子 Digest
+          TARGET_DIGESTS=$(printf "%s\n%s\n" "$MAIN_DIGEST" "$CHILD_DIGESTS" | awk 'NF && !seen[$0]++')
+
+          # 4. 在 GitHub Packages 版本列表中匹配出所有关联项，并生成 Summary 表格
+          {
+            echo "### 🔍 匹配结果：\`${PACKAGE}:${TAG}\`"
+            echo ""
+            echo "| 类型 | Version ID | Digest (SHA256) | 关联标签 | 创建时间 |"
+            echo "| :--- | :--- | :--- | :--- | :--- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          IDS_TO_DELETE=()
+          for DIGEST in $TARGET_DIGESTS; do
+            VER=$(jq -c --arg d "$DIGEST" '.[] | select(.name == $d)' all_versions.json)
+            if [ -n "$VER" ]; then
+              VID=$(echo "$VER" | jq -r '.id')
+              VURL=$(echo "$VER" | jq -r '.html_url')
+              VTAGS=$(echo "$VER" | jq -r '.metadata.container.tags | if length > 0 then join(", ") else "(无标签子镜像)" end')
+              VTIME=$(echo "$VER" | jq -r '.created_at')
+              ROLE=$( [ "$DIGEST" = "$MAIN_DIGEST" ] && echo "🏷️ 主标签索引" || echo "📦 关联子镜像" )
+
+              IDS_TO_DELETE+=("$VID")
+              echo "[$ROLE] ID: $VID | Digest: $DIGEST | Tags: $VTAGS"
+              echo "| ${ROLE} | [${VID}](${VURL}) | \`${DIGEST}\` | \`${VTAGS}\` | ${VTIME} |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          # 5. 根据 dry_run 决定是否删除
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "⚠️ [Dry Run] 共找到 ${#IDS_TO_DELETE[@]} 个关联项，未执行删除。"
+            echo "> ⚠️ **Dry Run 模式**：共找到 **${#IDS_TO_DELETE[@]}** 个关联项，未执行删除。核对无误后请取消勾选 \`dry_run\` 重新运行。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            for VID in "${IDS_TO_DELETE[@]}"; do
+              gh api -X DELETE "/users/${OWNER}/packages/container/${PACKAGE}/versions/${VID}"
+              echo "✅ 已删除 Version ID: ${VID}"
+            done
+            echo "> ✅ **已成功删除全部 ${#IDS_TO_DELETE[@]} 个关联项**" >> "$GITHUB_STEP_SUMMARY"
+          fi
