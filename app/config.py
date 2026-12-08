@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     RATE_LIMIT_PER_MODEL: bool = False     # 是否按 (Key, Model) 独立统计限频、冷却与轮询；默认 false 按整个 Key（账号）合并统计，更安全
     UPSTREAM_READ_TIMEOUT: float = 600.0   # 上游读取超时时长（秒）
     SSE_HEARTBEAT_INTERVAL: float = 15.0   # 流式等待/保活 SSE 心跳间隔（秒，0 表示禁用）
+    SSE_HEARTBEAT_MODE: Literal["comment", "empty_delta"] = "comment"  # SSE 心跳帧格式："comment"（: keep-alive）或 "empty_delta"（空 delta 的标准 OpenAI data 帧）
     STREAM_PRE_RESPONSE_WAIT: float = 2.0  # 流式发送首帧响应头前的宽限等待时长（秒，0 表示立即进入流式心跳）
 
     model_config = SettingsConfigDict(
@@ -72,6 +73,14 @@ class Settings(BaseSettings):
     def normalize_empty_backend_mode(cls, value):
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("SSE_HEARTBEAT_MODE", mode="before")
+    @classmethod
+    def normalize_sse_heartbeat_mode(cls, value):
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or "comment"
         return value
 
     @field_validator(

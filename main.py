@@ -63,6 +63,7 @@ BACKEND_MODE = getattr(config.settings, "BACKEND_MODE", None)
 GEMINI_INCLUDE_THOUGHTS = bool(getattr(config.settings, "GEMINI_INCLUDE_THOUGHTS", False))
 UPSTREAM_READ_TIMEOUT = float(getattr(config.settings, "UPSTREAM_READ_TIMEOUT", 600.0))
 SSE_HEARTBEAT_INTERVAL = float(getattr(config.settings, "SSE_HEARTBEAT_INTERVAL", 15.0))
+SSE_HEARTBEAT_MODE = str(getattr(config.settings, "SSE_HEARTBEAT_MODE", "comment"))
 STREAM_PRE_RESPONSE_WAIT = float(getattr(config.settings, "STREAM_PRE_RESPONSE_WAIT", 2.0))
 CLIENT_DISCONNECT_CHECK_INTERVAL = 0.5
 
@@ -865,6 +866,26 @@ def _format_stream_error_payload(exc: object) -> dict:
     return build_openai_error_payload(status_code, f"Streaming interrupted: {err_detail}")
 
 
+def _build_sse_heartbeat_frame(model: str, stream_id: str) -> str:
+    mode = str(SSE_HEARTBEAT_MODE or "comment").strip().lower()
+    if mode == "empty_delta":
+        payload = {
+            "id": stream_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    return ": keep-alive\n\n"
+
+
 async def _run_with_disconnect_cancel(request: Request | None, coro):
     checker = getattr(request, "is_disconnected", None) if request is not None else None
     if not callable(checker):
@@ -1109,6 +1130,11 @@ async def call_streaming_with_retry(path: str, body: dict):
 
 async def _stream_chat_completion_response(request: Request, body: dict, is_gemini: bool) -> Response:
     queue: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
+    stream_started_at = time.monotonic()
+    heartbeat_model = body.get("model") if isinstance(body.get("model"), str) else ""
+    stream_id = f"chatcmpl-hb-{secrets.token_hex(8)}"
+    heartbeats_sent = 0
+    disconnect_reason: str | None = None
 
     async def upstream_runner() -> None:
         pre_stream_transient_attempts = 0
@@ -1197,12 +1223,15 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                             f"total={usage_summary['total_tokens']}, "
                             f"inferred={usage_summary['inferred']})"
                         )
+                elapsed = time.monotonic() - stream_started_at
+                diag_parts = [f"elapsed={elapsed:.2f}s", f"heartbeats={heartbeats_sent}"]
+                if disconnect_reason:
+                    diag_parts.insert(0, f"reason={disconnect_reason}")
                 if used_api_key is not None:
-                    logger.info(
-                        f"Client disconnected early, aborted upstream request (key={mask_key(used_api_key)})"
-                    )
-                else:
-                    logger.info("Client disconnected early, aborted upstream request")
+                    diag_parts.append(f"key={mask_key(used_api_key)}")
+                logger.info(
+                    f"Client disconnected early, aborted upstream request ({', '.join(diag_parts)})"
+                )
                 raise
 
             except HTTPException as exc:
@@ -1293,10 +1322,12 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
     has_disconnect_checker = callable(getattr(request, "is_disconnected", None))
 
     async def watch_client_disconnect() -> None:
-        nonlocal disconnected_by_watch
+        nonlocal disconnected_by_watch, disconnect_reason
         while not upstream_task.done():
             if await _is_request_disconnected(request):
                 disconnected_by_watch = True
+                if disconnect_reason is None:
+                    disconnect_reason = "watch_poll"
                 cancel_upstream()
                 return
             await asyncio.sleep(CLIENT_DISCONNECT_CHECK_INTERVAL)
@@ -1340,6 +1371,8 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                     continue
                 break
         except BaseException:
+            if disconnect_reason is None:
+                disconnect_reason = "pre_wait_cancelled"
             cancel_upstream()
             if disconnect_task is not None and not disconnect_task.done():
                 disconnect_task.cancel()
@@ -1382,16 +1415,19 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
         send_initial_keepalive = heartbeat_interval > 0
 
     async def generate():
-        nonlocal get_task
+        nonlocal get_task, heartbeats_sent, disconnect_reason
         client_disconnected = False
         saw_done_sent = False
         try:
             if send_initial_keepalive:
                 if await _is_request_disconnected(request):
                     client_disconnected = True
+                    if disconnect_reason is None:
+                        disconnect_reason = "initial_heartbeat_check"
                     cancel_upstream()
                     return
-                yield ": keep-alive\n\n"
+                heartbeats_sent += 1
+                yield _build_sse_heartbeat_frame(heartbeat_model, stream_id)
 
             if initial_item is not None:
                 kind, payload = initial_item
@@ -1457,14 +1493,19 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
 
                 if await _is_request_disconnected(request):
                     client_disconnected = True
+                    if disconnect_reason is None:
+                        disconnect_reason = "heartbeat_check"
                     cancel_upstream()
                     break
                 if heartbeat_interval > 0:
-                    yield ": keep-alive\n\n"
+                    heartbeats_sent += 1
+                    yield _build_sse_heartbeat_frame(heartbeat_model, stream_id)
                     next_heartbeat_at = time.monotonic() + heartbeat_interval
 
         except (GeneratorExit, asyncio.CancelledError):
             client_disconnected = True
+            if disconnect_reason is None:
+                disconnect_reason = "stream_cancelled"
             cancel_upstream()
             raise
         finally:
@@ -1472,6 +1513,8 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                 disconnect_task.cancel()
             if get_task is not None and not get_task.done():
                 get_task.cancel()
+            if disconnect_reason is None and not upstream_task.done():
+                disconnect_reason = "stream_closed"
             cancel_upstream()
             with anyio.CancelScope(shield=True):
                 cleanup_tasks: list[asyncio.Task] = [upstream_task]
