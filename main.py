@@ -46,7 +46,14 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ===== API Key 与全局配置 =====
-API_KEYS = config.settings.API_KEYS
+def _shuffle_api_keys(keys: list[str]) -> list[str]:
+    """Copy and randomly shuffle API keys once at startup."""
+    shuffled = list(keys)
+    random.shuffle(shuffled)
+    return shuffled
+
+
+API_KEYS = _shuffle_api_keys(config.settings.API_KEYS)
 ALLOWED_TOKENS = config.settings.ALLOWED_TOKENS
 DEFAULT_MODEL_SCOPE = "__default__"
 MAX_MODEL_SCOPES = 1024
@@ -63,7 +70,7 @@ BASE_URL = config.settings.BASE_URL.rstrip("/")
 BACKEND_MODE = getattr(config.settings, "BACKEND_MODE", None)
 GEMINI_INCLUDE_THOUGHTS = bool(getattr(config.settings, "GEMINI_INCLUDE_THOUGHTS", False))
 UPSTREAM_READ_TIMEOUT = float(getattr(config.settings, "UPSTREAM_READ_TIMEOUT", 600.0))
-SSE_HEARTBEAT_INTERVAL = float(getattr(config.settings, "SSE_HEARTBEAT_INTERVAL", 15.0))
+SSE_HEARTBEAT_INTERVAL = float(getattr(config.settings, "SSE_HEARTBEAT_INTERVAL", 0.0))
 SSE_HEARTBEAT_MODE = str(getattr(config.settings, "SSE_HEARTBEAT_MODE", "comment"))
 STREAM_PRE_RESPONSE_WAIT = float(getattr(config.settings, "STREAM_PRE_RESPONSE_WAIT", 2.0))
 CLIENT_DISCONNECT_CHECK_INTERVAL = 0.5
@@ -126,6 +133,9 @@ def _compute_transient_retry_delay(retry_num: int) -> float:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logger.info(
+        f"Starting up with {len(API_KEYS)} API keys (order: {[mask_key(k) for k in API_KEYS]})"
+    )
     app.state.http_client = httpx.AsyncClient(
         timeout=_build_upstream_timeout(),
         limits=UPSTREAM_LIMITS,

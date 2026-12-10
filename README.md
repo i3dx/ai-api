@@ -15,7 +15,7 @@
 
 ## 当前特性
 
-- 多 API Key 轮询（默认按 Key 统一轮询；可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立轮询）
+- 多 API Key 轮询（服务启动从环境变量首次读取 `API_KEYS` 后随机打乱一次顺序，避免容器多次重启总是优先消耗前部 Key；默认按 Key 统一轮询，可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立轮询）
 - 全局限频控制，避免请求过于密集
 - 单 Key 限频与冷却控制，默认按整个 Key（账号）合并统计以防止多模型并发打爆同一账号配额；也可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立统计（适配按模型分摊配额的供应商）
 - 自动重试与换 Key
@@ -52,7 +52,7 @@
 
 对于流式请求，代理还内置长连接保活与下游断连回收机制：
 
-- 若上游在 `STREAM_PRE_RESPONSE_WAIT`（默认 `2s`）内完成首包或快速失败，代理仍返回真实 HTTP 状态码与 `Retry-After`；若超过该窗口上游仍在思考或重试等待，则立即发送 `200 OK` 并每 `SSE_HEARTBEAT_INTERVAL`（默认 `15s`）按 `SSE_HEARTBEAT_MODE` 发送保活心跳（默认 `comment` 发送 `: keep-alive\n\n`，可选 `empty_delta` 发送空 `delta: {}` 的标准 OpenAI `data:` 分片），防止 Nginx / 客户端空闲断连
+- 若上游在 `STREAM_PRE_RESPONSE_WAIT`（默认 `2s`）内完成首包或快速失败，代理仍返回真实 HTTP 状态码与 `Retry-After`；若超过该窗口上游仍在思考或重试等待，则立即发送 `200 OK`，并在开启心跳（`SSE_HEARTBEAT_INTERVAL > 0`，默认 `0` 即禁用）时每 `SSE_HEARTBEAT_INTERVAL` 秒按 `SSE_HEARTBEAT_MODE` 发送保活心跳（默认 `comment` 发送 `: keep-alive\n\n`，可选 `empty_delta` 发送空 `delta: {}` 的标准 OpenAI `data:` 分片），防止 Nginx / 客户端空闲断连
 - 在 `200 OK` 发出后、首个业务 `data:` 分片发出前，仍会在网关内部透明换 Key / 重试瞬时故障；若所有重试均失败，则在流内下发标准 OpenAI 错误事件与 `data: [DONE]`
 - 全程并发监听下游连接状态（包括等待首包期间与流式传输期间），一旦检测到客户端主动断开，立即取消上游请求 Task 并关闭连接，避免上游长考或配额浪费（非流式请求在等待期间也会联动取消）
 
@@ -110,14 +110,14 @@ MAX_TPM_KEY_RETRIES=2
 MAX_TRANSIENT_RETRIES=1
 RATE_LIMIT_PER_MODEL=false
 UPSTREAM_READ_TIMEOUT=600.0
-SSE_HEARTBEAT_INTERVAL=15.0
+SSE_HEARTBEAT_INTERVAL=0.0
 SSE_HEARTBEAT_MODE="comment"
 STREAM_PRE_RESPONSE_WAIT=2.0
 ```
 
 配置项说明：
 
-- `API_KEYS`：上游 API Key 列表（JSON 数组格式，自动去重且不能为空），必填
+- `API_KEYS`：上游 API Key 列表（JSON 数组格式，自动去重且不能为空；启动读取后会随机排序一次用于轮询），必填
 - `ALLOWED_TOKENS`：允许客户端访问本服务的 Bearer Token 列表（JSON 数组格式，不能为空），必填
 - `BASE_URL`：上游兼容接口地址，必填，服务会自动去除末尾 `/`（如 OpenAI 为 `https://api.openai.com/v1`，Gemini OpenAI 兼容端点为 `https://generativelanguage.googleapis.com/v1beta/openai`）
 - `BACKEND_MODE`：后端模式，可选，支持 `generic` 或 `gemini`，默认不设置（未设置或留空时按 `model` 是否以 `gemini` 开头自动识别）
@@ -131,7 +131,7 @@ STREAM_PRE_RESPONSE_WAIT=2.0
 - `MAX_TRANSIENT_RETRIES`：触发任意 `5xx` 服务端报错或上游瞬时网络故障时，单次请求最多切换不同 Key 重试的次数（最小为 `0` 表示不重试），默认 `1`
 - `RATE_LIMIT_PER_MODEL`：是否按 `(Key, Model)` 独立统计限流、冷却、单 Key 节流与轮询游标，布尔值，默认 `False`（按整个账号/Key 合并统计，更安全）；若确认上游供应商按模型独立计算配额且不共享限流，可设为 `true`
 - `UPSTREAM_READ_TIMEOUT`：上游请求读取超时时长（涵盖首包等待与流式相邻分片间隔），单位秒，必须大于 `0`，默认 `600.0`
-- `SSE_HEARTBEAT_INTERVAL`：流式响应等待上游或分片静默时向下游发送心跳的间隔，单位秒，默认 `15.0`（设为 `0` 可禁用周期性心跳）
+- `SSE_HEARTBEAT_INTERVAL`：流式响应等待上游或分片静默时向下游发送心跳的间隔，单位秒，默认 `0.0`（默认不启用心跳；设为大于 `0` 如 `15.0` 可开启周期性心跳）
 - `SSE_HEARTBEAT_MODE`：流式心跳帧格式，可选 `comment`（默认，发送标准 SSE 注释 `: keep-alive\n\n`）或 `empty_delta`（发送 `delta: {}` 的标准 OpenAI `chat.completion.chunk` `data:` 帧，适合会忽略注释行且按首个/相邻 `data:` 帧计时超时的客户端或网关）
 - `STREAM_PRE_RESPONSE_WAIT`：流式请求在提前发送 `200 OK` 响应头前等待上游首包/快失败的宽限时间，单位秒，默认 `2.0`（设为 `0` 表示立即返回 `200 OK` 并进入心跳保活）
 - `ENV_FILE`：可选，用于指定另一个环境文件路径，默认 `.env`
