@@ -133,8 +133,13 @@ def _compute_transient_retry_delay(retry_num: int) -> float:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    hb_interval = max(0.0, float(SSE_HEARTBEAT_INTERVAL))
+    hb_mode = str(SSE_HEARTBEAT_MODE or "comment").strip().lower()
+    pre_wait = max(0.0, float(STREAM_PRE_RESPONSE_WAIT))
     logger.info(
-        f"Starting up with {len(API_KEYS)} API keys (order: {[mask_key(k) for k in API_KEYS]})"
+        f"Starting up with {len(API_KEYS)} API keys (order: {[mask_key(k) for k in API_KEYS]}), "
+        f"sse_heartbeat_interval={hb_interval:g}s, sse_heartbeat_mode={hb_mode}, "
+        f"stream_pre_response_wait={pre_wait:g}s, upstream_read_timeout={UPSTREAM_READ_TIMEOUT:g}s"
     )
     app.state.http_client = httpx.AsyncClient(
         timeout=_build_upstream_timeout(),
@@ -1285,6 +1290,11 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
     stream_model = normalize_model_name(body)
     heartbeat_model = body.get("model") if isinstance(body.get("model"), str) else ""
     stream_id = f"chatcmpl-hb-{secrets.token_hex(8)}"
+    heartbeat_interval = max(0.0, float(SSE_HEARTBEAT_INTERVAL))
+    heartbeat_mode = str(SSE_HEARTBEAT_MODE or "comment").strip().lower()
+    pre_wait = max(0.0, float(STREAM_PRE_RESPONSE_WAIT))
+    if heartbeat_interval > 0:
+        pre_wait = min(pre_wait, heartbeat_interval)
     heartbeats_sent = 0
     disconnect_reason: str | None = None
 
@@ -1329,13 +1339,17 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                         elif event_lines:
                             if any(not item.startswith(":") for item in event_lines):
                                 has_emitted_data = True
-                            await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                                await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                            else:
+                                await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
                             event_lines.clear()
 
                     if event_lines:
                         if any(not item.startswith(":") for item in event_lines):
                             has_emitted_data = True
-                        await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                            await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                        else:
+                            await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
                         event_lines.clear()
 
                     if is_gemini:
@@ -1387,7 +1401,12 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                                 f"inferred={usage_summary['inferred']})"
                             )
                     elapsed = time.monotonic() - stream_started_at
-                    diag_parts = [f"elapsed={elapsed:.2f}s", f"heartbeats={heartbeats_sent}"]
+                    diag_parts = [
+                        f"elapsed={elapsed:.2f}s",
+                        f"heartbeats={heartbeats_sent}",
+                        f"hb_interval={heartbeat_interval:g}s",
+                        f"hb_mode={heartbeat_mode}",
+                    ]
                     if disconnect_reason:
                         diag_parts.insert(0, f"reason={disconnect_reason}")
                     if used_api_key is not None:
@@ -1408,7 +1427,11 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                         f"[Stream] Upstream read timeout ({UPSTREAM_READ_TIMEOUT:g}s){key_info}: {timeout_detail}"
                     )
                     if event_lines:
-                        await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                        if any(not item.startswith(":") for item in event_lines):
+                            has_emitted_data = True
+                            await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                        else:
+                            await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
                         event_lines.clear()
                     if has_emitted_data:
                         await queue.put(("error", exc))
@@ -1458,7 +1481,11 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                     err_detail = str(exc) or type(exc).__name__
                     logger.error(f"Error during streaming: {err_detail}")
                     if event_lines:
-                        await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                        if any(not item.startswith(":") for item in event_lines):
+                            has_emitted_data = True
+                            await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                        else:
+                            await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
                         event_lines.clear()
                     if has_emitted_data:
                         await queue.put(("error", exc))
@@ -1478,7 +1505,11 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                     err_detail = str(exc) or type(exc).__name__
                     logger.error(f"Error during streaming: {err_detail}")
                     if event_lines:
-                        await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                        if any(not item.startswith(":") for item in event_lines):
+                            has_emitted_data = True
+                            await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                        else:
+                            await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
                         event_lines.clear()
                     await queue.put(("error", exc))
                     return
@@ -1514,11 +1545,6 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
     disconnect_task = (
         asyncio.create_task(watch_client_disconnect()) if has_disconnect_checker else None
     )
-
-    heartbeat_interval = max(0.0, float(SSE_HEARTBEAT_INTERVAL))
-    pre_wait = max(0.0, float(STREAM_PRE_RESPONSE_WAIT))
-    if heartbeat_interval > 0:
-        pre_wait = min(pre_wait, heartbeat_interval)
 
     get_task: asyncio.Task[tuple[str, object]] | None = None
     initial_item: tuple[str, object] | None = None
@@ -1588,6 +1614,8 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                     raise err
                 logger.error(f"Streaming setup error: {err}")
                 raise HTTPException(status_code=500, detail="Unexpected streaming error.")
+            if initial_item[0] == "comment" and heartbeat_interval > 0 and heartbeat_mode == "empty_delta":
+                send_initial_keepalive = True
         else:
             send_initial_keepalive = heartbeat_interval > 0
     else:
@@ -1663,7 +1691,7 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                         yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                         break
                     yield payload
-                    if heartbeat_interval > 0:
+                    if heartbeat_interval > 0 and (kind != "comment" or heartbeat_mode != "empty_delta"):
                         next_heartbeat_at = time.monotonic() + heartbeat_interval
                     continue
 
