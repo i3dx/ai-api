@@ -1,6 +1,6 @@
 # AI-API
 
-一个基于 FastAPI 的 OpenAI 兼容代理服务。
+一个基于 FastAPI 的 OpenAI / Anthropic 双协议兼容代理服务。
 
 这个项目最早来源于一个轻量级代理实现，当前版本已经围绕实际使用场景做了较多调整，重点解决了多 Key 轮询时的限频、重试与兼容性问题，适合作为自托管的统一 API 入口。
 
@@ -19,7 +19,8 @@
 - 全局限频控制，避免请求过于密集
 - 单 Key 限频与冷却控制，默认按整个 Key（账号）合并统计以防止多模型并发打爆同一账号配额；也可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立统计（适配按模型分摊配额的供应商）
 - 自动重试与换 Key
-- 支持非流式和流式聊天补全
+- 支持非流式和流式聊天补全（OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages`，可直接对接 Claude Code）
+- 支持 Anthropic Token 估算接口 `/v1/messages/count_tokens` 与可选模型映射 `ANTHROPIC_MODEL_MAP`
 - 支持 `embeddings` 透传
 - 支持模型列表查询
 - Bearer Token 鉴权
@@ -101,6 +102,7 @@ ALLOWED_TOKENS=["client-token-1","client-token-2"]
 BASE_URL="https://api.openai.com/v1"
 BACKEND_MODE="generic"
 GEMINI_INCLUDE_THOUGHTS=false
+ANTHROPIC_MODEL_MAP={}
 GLOBAL_THROTTLE_INTERVAL=1.0
 KEY_THROTTLE_INTERVAL=6.0
 RPM_COOLDOWN_SECONDS=60.0
@@ -122,6 +124,7 @@ STREAM_PRE_RESPONSE_WAIT=2.0
 - `BASE_URL`：上游兼容接口地址，必填，服务会自动去除末尾 `/`（如 OpenAI 为 `https://api.openai.com/v1`，Gemini OpenAI 兼容端点为 `https://generativelanguage.googleapis.com/v1beta/openai`）
 - `BACKEND_MODE`：后端模式，可选，支持 `generic` 或 `gemini`，默认不设置（未设置或留空时按 `model` 是否以 `gemini` 开头自动识别）
 - `GEMINI_INCLUDE_THOUGHTS`：是否在 Gemini 模式下将 `reasoning_effort` 自动转换为带 `include_thoughts=true` 的 `thinking_config`，布尔值，默认 `False`
+- `ANTHROPIC_MODEL_MAP`：可选，Anthropic 接口请求模型名到上游模型名的 JSON 映射（默认 `{}`，支持精确匹配与 `"*"` 兜底，例如 `{"claude-sonnet-4-20250514":"gpt-4.1","*":"gpt-4o"}`）
 - `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒，默认 `1.0`
 - `KEY_THROTTLE_INTERVAL`：单 Key 两次使用之间的最小间隔（默认 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并计算；设为 `true` 时按 `(Key, Model)` 独立计算），单位秒，默认 `6.0`
 - `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `60.0`
@@ -272,6 +275,47 @@ Content-Type: application/json
 
 流式请求同样可用，只需把 `stream` 设为 `true`。
 
+### Anthropic Messages 接口（兼容 Claude Code）
+
+支持 `x-api-key` 或 `Authorization: Bearer` 两种鉴权方式（均校验 `ALLOWED_TOKENS`），自动完成 Anthropic Messages API 与上游 OpenAI Chat Completions 协议互转（包含系统提示词、多模态图片、`tools` / `tool_use` / `tool_result`、`thinking` 思考块、流式 SSE 事件与错误格式规范化），并完整复用多 Key 轮询、限流冷却、重试与 Gemini 兼容逻辑。
+
+```http
+POST /v1/messages
+x-api-key: client-token-1
+anthropic-version: 2023-06-01
+Content-Type: application/json
+
+{
+  "model": "gpt-4o-mini",
+  "max_tokens": 1024,
+  "messages": [
+    {
+      "role": "user",
+      "content": "你好"
+    }
+  ],
+  "stream": true
+}
+```
+
+Token 估算接口（本地估算，不消耗上游额度）：
+
+```http
+POST /v1/messages/count_tokens
+x-api-key: client-token-1
+Content-Type: application/json
+```
+
+#### 配合 Claude Code 使用
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
+export ANTHROPIC_AUTH_TOKEN="client-token-1"
+export ANTHROPIC_MODEL="gpt-4.1"
+# 如上游模型名与 Claude 默认模型名不同，也可在服务端配置 ANTHROPIC_MODEL_MAP
+claude
+```
+
 ### 向量接口
 
 ```http
@@ -296,6 +340,7 @@ Content-Type: application/json
 ## 项目结构
 
 - `main.py`：主应用入口、FastAPI 生命周期与连接池、路由、鉴权、节流调度与重试逻辑
+- `app/anthropic.py`：Anthropic Messages API 协议转换（请求/响应转换、SSE 状态机、错误规范化与 Token 估算）
 - `app/gemini.py`：Gemini 后端兼容逻辑（思考配置转换、`thought_signature` 缓存恢复、SSE 与用量补全）
 - `app/config.py`：环境变量与配置校验加载
 - `app/__init__.py`：`app` 包初始化文件

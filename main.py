@@ -23,6 +23,15 @@ import httpx
 import uvicorn
 
 from app import config
+from app.anthropic import (
+    AnthropicStreamConverter,
+    anthropic_to_openai_request,
+    build_anthropic_error_payload,
+    build_anthropic_ping_frame,
+    estimate_anthropic_input_tokens,
+    format_anthropic_sse,
+    openai_to_anthropic_response,
+)
 from app.gemini import (
     GEMINI_25_THINKING_BUDGET_MAP,
     GEMINI_SUPPORTED_THINKING_LEVELS,
@@ -69,6 +78,7 @@ RATE_LIMIT_PER_MODEL = bool(getattr(config.settings, "RATE_LIMIT_PER_MODEL", Fal
 BASE_URL = config.settings.BASE_URL.rstrip("/")
 BACKEND_MODE = getattr(config.settings, "BACKEND_MODE", None)
 GEMINI_INCLUDE_THOUGHTS = bool(getattr(config.settings, "GEMINI_INCLUDE_THOUGHTS", False))
+ANTHROPIC_MODEL_MAP = dict(getattr(config.settings, "ANTHROPIC_MODEL_MAP", {}) or {})
 UPSTREAM_READ_TIMEOUT = float(getattr(config.settings, "UPSTREAM_READ_TIMEOUT", 600.0))
 SSE_HEARTBEAT_INTERVAL = float(getattr(config.settings, "SSE_HEARTBEAT_INTERVAL", 0.0))
 SSE_HEARTBEAT_MODE = str(getattr(config.settings, "SSE_HEARTBEAT_MODE", "comment"))
@@ -237,8 +247,18 @@ def build_openai_error_payload(status_code: int, detail) -> dict:
     }
 
 
+def _is_anthropic_request(request: Request) -> bool:
+    return request.url.path.startswith("/v1/messages")
+
+
 @app.exception_handler(HTTPException)
 async def openai_http_exception_handler(request: Request, exc: HTTPException):
+    if _is_anthropic_request(request):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=build_anthropic_error_payload(exc.status_code, exc.detail),
+            headers=exc.headers,
+        )
     return JSONResponse(
         status_code=exc.status_code,
         content=build_openai_error_payload(exc.status_code, exc.detail),
@@ -610,6 +630,29 @@ async def verify_authorization(authorization: str | None = Header(default=None))
     return candidate
 
 
+async def verify_anthropic_authorization(
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+    authorization: str | None = Header(default=None),
+) -> str:
+    candidate: str | None = None
+    if x_api_key and x_api_key.strip():
+        candidate = x_api_key.strip()
+    elif authorization:
+        scheme, sep, token = authorization.strip().partition(" ")
+        if not sep or scheme.lower() != "bearer" or not token.strip():
+            logger.error("Invalid Authorization header format")
+            raise HTTPException(status_code=401, detail="Invalid Authorization header format")
+        candidate = token.strip()
+    else:
+        logger.error("Missing x-api-key or Authorization header")
+        raise HTTPException(status_code=401, detail="Missing x-api-key or Authorization header")
+
+    if not any(secrets.compare_digest(candidate, allowed) for allowed in ALLOWED_TOKENS):
+        logger.error("Invalid Anthropic API token")
+        raise HTTPException(status_code=401, detail="Invalid token")
+    return candidate
+
+
 async def parse_json_object_body(request: Request) -> dict:
     try:
         body = await request.json()
@@ -938,6 +981,18 @@ def _format_stream_error_payload(exc: object) -> dict:
     )
     status_code = 504 if isinstance(exc, httpx.ReadTimeout) else 502
     return build_openai_error_payload(status_code, f"Streaming interrupted: {err_detail}")
+
+
+def _format_anthropic_stream_error_payload(exc: object) -> dict:
+    if isinstance(exc, HTTPException):
+        return build_anthropic_error_payload(exc.status_code, exc.detail)
+    err_detail = str(exc) or (
+        f"read timeout after {UPSTREAM_READ_TIMEOUT:g}s"
+        if isinstance(exc, httpx.ReadTimeout)
+        else type(exc).__name__
+    )
+    status_code = 504 if isinstance(exc, httpx.ReadTimeout) else 502
+    return build_anthropic_error_payload(status_code, f"Streaming interrupted: {err_detail}")
 
 
 def _build_sse_heartbeat_frame(model: str, stream_id: str) -> str:
@@ -1284,7 +1339,13 @@ async def call_streaming_with_retry(path: str, body: dict):
     _raise_all_keys_exhausted(is_stream=True, model=model)
 
 
-async def _stream_chat_completion_response(request: Request, body: dict, is_gemini: bool) -> Response:
+async def _stream_chat_completion_response(
+    request: Request,
+    body: dict,
+    is_gemini: bool,
+    anthropic_model: str | None = None,
+) -> Response:
+    is_anthropic = anthropic_model is not None
     queue: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
     stream_started_at = time.monotonic()
     stream_model = normalize_model_name(body)
@@ -1321,6 +1382,9 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                 pending_tool_calls: dict[tuple[int, int], dict] = {}
                 stream_state: dict = {}
                 event_lines: list[str] = []
+                anthropic_converter = (
+                    AnthropicStreamConverter(anthropic_model) if is_anthropic else None
+                )
 
                 try:
                     response, client, owns_client, used_api_key = await call_streaming_with_retry(
@@ -1335,6 +1399,14 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                                 )
                             elif line.startswith("data:") and line[5:].strip() == "[DONE]":
                                 stream_state["saw_done"] = True
+
+                            if anthropic_converter is not None:
+                                if line.startswith("data:"):
+                                    for frame in anthropic_converter.process_openai_line(line):
+                                        has_emitted_data = True
+                                        await queue.put(("chunk", frame))
+                                continue
+
                             event_lines.append(line)
                         elif event_lines:
                             if any(not item.startswith(":") for item in event_lines):
@@ -1344,7 +1416,12 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                                 await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
                             event_lines.clear()
 
-                    if event_lines:
+                    if anthropic_converter is not None:
+                        for frame in anthropic_converter.finish():
+                            has_emitted_data = True
+                            await queue.put(("chunk", frame))
+                        stream_state["saw_done"] = True
+                    elif event_lines:
                         if any(not item.startswith(":") for item in event_lines):
                             has_emitted_data = True
                             await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
@@ -1634,7 +1711,11 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                     cancel_upstream()
                     return
                 heartbeats_sent += 1
-                yield _build_sse_heartbeat_frame(heartbeat_model, stream_id)
+                yield (
+                    build_anthropic_ping_frame()
+                    if is_anthropic
+                    else _build_sse_heartbeat_frame(heartbeat_model, stream_id)
+                )
 
             if initial_item is not None:
                 kind, payload = initial_item
@@ -1642,8 +1723,12 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                     saw_done_sent = bool(payload)
                     return
                 if kind == "error":
-                    err_payload = _format_stream_error_payload(payload)
-                    yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                    if is_anthropic:
+                        err_payload = _format_anthropic_stream_error_payload(payload)
+                        yield format_anthropic_sse("error", err_payload)
+                    else:
+                        err_payload = _format_stream_error_payload(payload)
+                        yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                     return
                 yield payload
 
@@ -1687,8 +1772,12 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                         saw_done_sent = bool(payload)
                         break
                     if kind == "error":
-                        err_payload = _format_stream_error_payload(payload)
-                        yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                        if is_anthropic:
+                            err_payload = _format_anthropic_stream_error_payload(payload)
+                            yield format_anthropic_sse("error", err_payload)
+                        else:
+                            err_payload = _format_stream_error_payload(payload)
+                            yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                         break
                     yield payload
                     if heartbeat_interval > 0 and (kind != "comment" or heartbeat_mode != "empty_delta"):
@@ -1706,7 +1795,11 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                     break
                 if heartbeat_interval > 0:
                     heartbeats_sent += 1
-                    yield _build_sse_heartbeat_frame(heartbeat_model, stream_id)
+                    yield (
+                        build_anthropic_ping_frame()
+                        if is_anthropic
+                        else _build_sse_heartbeat_frame(heartbeat_model, stream_id)
+                    )
                     next_heartbeat_at = time.monotonic() + heartbeat_interval
 
         except (GeneratorExit, asyncio.CancelledError):
@@ -1731,7 +1824,7 @@ async def _stream_chat_completion_response(request: Request, body: dict, is_gemi
                     cleanup_tasks.append(disconnect_task)
                 await asyncio.gather(*cleanup_tasks, return_exceptions=True)
 
-            if not client_disconnected and not saw_done_sent:
+            if not is_anthropic and not client_disconnected and not saw_done_sent:
                 try:
                     yield "data: [DONE]\n\n"
                 except (GeneratorExit, asyncio.CancelledError):
@@ -1779,6 +1872,60 @@ async def chat_completion(request: Request, _: str = Depends(verify_authorizatio
     if is_gemini and isinstance(result, dict):
         normalize_and_cache_gemini_response(result)
     return result
+
+
+# ===== Anthropic Messages API（兼容 Claude Code） =====
+@app.post("/v1/messages")
+async def anthropic_messages(
+    request: Request,
+    _: str = Depends(verify_anthropic_authorization),
+):
+    body = await parse_json_object_body(request)
+    if not isinstance(body.get("messages"), list) or not body["messages"]:
+        raise HTTPException(status_code=400, detail="'messages' must be a non-empty list.")
+
+    raw_stream = body.get("stream", False)
+    if raw_stream is None:
+        is_stream = False
+    elif isinstance(raw_stream, bool):
+        is_stream = raw_stream
+    else:
+        raise HTTPException(status_code=400, detail="'stream' must be a boolean.")
+
+    openai_body, requested_model = anthropic_to_openai_request(
+        body,
+        model_map=ANTHROPIC_MODEL_MAP,
+    )
+    is_gemini = detect_backend_mode(openai_body) == "gemini"
+    openai_body = prepare_chat_body(openai_body)
+
+    if is_stream:
+        return await _stream_chat_completion_response(
+            request,
+            openai_body,
+            is_gemini,
+            anthropic_model=requested_model,
+        )
+
+    result = await _run_with_disconnect_cancel(
+        request, call_with_retry("/chat/completions", openai_body)
+    )
+    if isinstance(result, Response):
+        return result
+    if is_gemini and isinstance(result, dict):
+        normalize_and_cache_gemini_response(result)
+    if isinstance(result, dict):
+        return openai_to_anthropic_response(result, requested_model)
+    return result
+
+
+@app.post("/v1/messages/count_tokens")
+async def anthropic_count_tokens(
+    request: Request,
+    _: str = Depends(verify_anthropic_authorization),
+):
+    body = await parse_json_object_body(request)
+    return {"input_tokens": estimate_anthropic_input_tokens(body)}
 
 
 # ===== Embeddings（透传模式） =====
