@@ -1,8 +1,10 @@
+import json
 import math
 import os
-from typing import List, Literal, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import field_validator
+from pydantic import BaseModel, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,7 +12,7 @@ def _normalize_non_empty_list(values: List[str], field_name: str) -> List[str]:
     cleaned: list[str] = []
     seen: set[str] = set()
     for item in values:
-        stripped = item.strip()
+        stripped = str(item).strip()
         if not stripped or stripped in seen:
             continue
         seen.add(stripped)
@@ -20,12 +22,153 @@ def _normalize_non_empty_list(values: List[str], field_name: str) -> List[str]:
     return cleaned
 
 
+def _validate_base_url(value: str) -> str:
+    cleaned = value.strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("BASE_URL must not be empty")
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        raise ValueError("BASE_URL must start with http:// or https://")
+    return cleaned
+
+
+def _validate_model_map(value: Dict[str, str]) -> Dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for k, v in value.items():
+        key = str(k).strip()
+        target = str(v).strip()
+        if key and target:
+            cleaned[key] = target
+    return cleaned
+
+
+class UpstreamConfig(BaseModel):
+    name: str
+    base_url: str
+    api_keys: List[str]
+    backend_mode: Optional[Literal["generic", "gemini"]] = None
+    gemini_include_thoughts: Optional[bool] = None
+    anthropic_model_map: Optional[Dict[str, str]] = None
+    global_throttle_interval: Optional[float] = None
+    key_throttle_interval: Optional[float] = None
+    rpm_cooldown_seconds: Optional[float] = None
+    rpd_cooldown_seconds: Optional[float] = None
+    max_rpm_key_retries: Optional[int] = None
+    max_tpm_key_retries: Optional[int] = None
+    max_transient_retries: Optional[int] = None
+    rate_limit_per_model: Optional[bool] = None
+    upstream_read_timeout: Optional[float] = None
+    sse_heartbeat_interval: Optional[float] = None
+    sse_heartbeat_mode: Optional[Literal["comment", "empty_delta"]] = None
+    stream_pre_response_wait: Optional[float] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_field_case(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            return {str(k).strip().lower(): v for k, v in data.items()}
+        return data
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Upstream name must not be empty")
+        if "/" in cleaned or any(ch.isspace() for ch in cleaned):
+            raise ValueError("Upstream name must not contain '/' or whitespace")
+        return cleaned
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_upstream_base_url(cls, value: str) -> str:
+        return _validate_base_url(value)
+
+    @field_validator("api_keys")
+    @classmethod
+    def validate_upstream_api_keys(cls, value: List[str]) -> List[str]:
+        return _normalize_non_empty_list(value, "api_keys")
+
+    @field_validator("backend_mode", mode="before")
+    @classmethod
+    def normalize_backend_mode(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("anthropic_model_map", mode="before")
+    @classmethod
+    def normalize_model_map(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return {}
+        return value
+
+    @field_validator("anthropic_model_map")
+    @classmethod
+    def validate_upstream_model_map(cls, value: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+        if value is None:
+            return None
+        return _validate_model_map(value)
+
+    @field_validator("sse_heartbeat_mode", mode="before")
+    @classmethod
+    def normalize_hb_mode(cls, value):
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
+        return value
+
+    @field_validator(
+        "global_throttle_interval",
+        "key_throttle_interval",
+        "rpm_cooldown_seconds",
+        "rpd_cooldown_seconds",
+        "sse_heartbeat_interval",
+        "stream_pre_response_wait",
+    )
+    @classmethod
+    def validate_non_negative_float(cls, value: Optional[float]) -> Optional[float]:
+        if value is None:
+            return None
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("Interval/cooldown seconds must be finite and >= 0")
+        return value
+
+    @field_validator("max_rpm_key_retries", "max_tpm_key_retries", "max_transient_retries")
+    @classmethod
+    def validate_non_negative_int(cls, value: Optional[int]) -> Optional[int]:
+        if value is None:
+            return None
+        if value < 0:
+            raise ValueError("Retry count must be >= 0")
+        return value
+
+    @field_validator("upstream_read_timeout")
+    @classmethod
+    def validate_timeout(cls, value: Optional[float]) -> Optional[float]:
+        if value is None:
+            return None
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("upstream_read_timeout must be finite and > 0")
+        return value
+
+
 class Settings(BaseSettings):
-    API_KEYS: List[str]
     ALLOWED_TOKENS: List[str]
-    BASE_URL: str
+
+    # 多上游配置（优先于单上游配置；二选一：UPSTREAMS_FILE 或 UPSTREAMS）
+    UPSTREAMS_FILE: Optional[str] = None
+    UPSTREAMS: Optional[List[UpstreamConfig]] = None
+
+    # 单上游配置（向后兼容；未配置 UPSTREAMS / UPSTREAMS_FILE 时必填）
+    API_KEYS: Optional[List[str]] = None
+    BASE_URL: Optional[str] = None
+
+    # 全局默认值（单上游直接使用；多上游中未单独覆盖的字段自动继承这些默认值）
     BACKEND_MODE: Optional[Literal["generic", "gemini"]] = None
     GEMINI_INCLUDE_THOUGHTS: bool = False  # Gemini 模式下是否将 reasoning_effort 自动转换为带 include_thoughts=true 的 thinking_config
+    ANTHROPIC_MODEL_MAP: Dict[str, str] = {}  # 可选：Anthropic 接口模型名到上游模型名的映射
     GLOBAL_THROTTLE_INTERVAL: float = 1.0  # 全局最小发送间隔（秒）
     KEY_THROTTLE_INTERVAL: float = 6.0     # 同一 Key 最小使用间隔（秒）
     RPM_COOLDOWN_SECONDS: float = 60.0     # RPM 429 触发后该 key 的冷却时长（秒）
@@ -36,7 +179,7 @@ class Settings(BaseSettings):
     RATE_LIMIT_PER_MODEL: bool = False     # 是否按 (Key, Model) 独立统计限频、冷却与轮询；默认 false 按整个 Key（账号）合并统计，更安全
     UPSTREAM_READ_TIMEOUT: float = 600.0   # 上游读取超时时长（秒）
     SSE_HEARTBEAT_INTERVAL: float = 0.0   # 流式等待/保活 SSE 心跳间隔（秒，默认 0 表示禁用）
-    SSE_HEARTBEAT_MODE: Literal["comment", "empty_delta"] = "comment"  # SSE 心跳帧格式："comment"（: keep-alive）或 "empty_delta"（空 delta 的标准 OpenAI data 帧）
+    SSE_HEARTBEAT_MODE: Literal["comment", "empty_delta"] = "comment"  # SSE 心跳帧格式："comment"（: keep-alive）或 "empty_delta"
     STREAM_PRE_RESPONSE_WAIT: float = 2.0  # 流式发送首帧响应头前的宽限等待时长（秒，0 表示立即进入流式心跳）
 
     model_config = SettingsConfigDict(
@@ -50,7 +193,9 @@ class Settings(BaseSettings):
 
     @field_validator("API_KEYS")
     @classmethod
-    def validate_api_keys(cls, value: List[str]) -> List[str]:
+    def validate_api_keys(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
         return _normalize_non_empty_list(value, "API_KEYS")
 
     @field_validator("ALLOWED_TOKENS")
@@ -58,15 +203,26 @@ class Settings(BaseSettings):
     def validate_allowed_tokens(cls, value: List[str]) -> List[str]:
         return _normalize_non_empty_list(value, "ALLOWED_TOKENS")
 
+    @field_validator("BASE_URL", mode="before")
+    @classmethod
+    def normalize_empty_base_url(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("BASE_URL")
     @classmethod
-    def validate_base_url(cls, value: str) -> str:
-        cleaned = value.strip().rstrip("/")
-        if not cleaned:
-            raise ValueError("BASE_URL must not be empty")
-        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
-            raise ValueError("BASE_URL must start with http:// or https://")
-        return cleaned
+    def validate_base_url(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return _validate_base_url(value)
+
+    @field_validator("UPSTREAMS_FILE", mode="before")
+    @classmethod
+    def normalize_empty_upstreams_file(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("BACKEND_MODE", mode="before")
     @classmethod
@@ -74,6 +230,20 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("ANTHROPIC_MODEL_MAP", mode="before")
+    @classmethod
+    def normalize_anthropic_model_map(cls, value):
+        if value is None:
+            return {}
+        if isinstance(value, str) and not value.strip():
+            return {}
+        return value
+
+    @field_validator("ANTHROPIC_MODEL_MAP")
+    @classmethod
+    def validate_anthropic_model_map(cls, value: Dict[str, str]) -> Dict[str, str]:
+        return _validate_model_map(value)
 
     @field_validator("SSE_HEARTBEAT_MODE", mode="before")
     @classmethod
@@ -97,7 +267,6 @@ class Settings(BaseSettings):
             raise ValueError("Interval/cooldown seconds must be finite and >= 0")
         return value
 
-
     @field_validator("MAX_RPM_KEY_RETRIES", "MAX_TPM_KEY_RETRIES", "MAX_TRANSIENT_RETRIES")
     @classmethod
     def validate_non_negative_retries(cls, value: int) -> int:
@@ -111,6 +280,141 @@ class Settings(BaseSettings):
         if not math.isfinite(value) or value <= 0:
             raise ValueError("UPSTREAM_READ_TIMEOUT must be finite and > 0")
         return value
+
+    @model_validator(mode="after")
+    def load_and_validate_upstreams(self) -> "Settings":
+        raw_upstreams: list[UpstreamConfig] = []
+
+        if self.UPSTREAMS:
+            raw_upstreams = list(self.UPSTREAMS)
+        elif self.UPSTREAMS_FILE:
+            file_path = Path(self.UPSTREAMS_FILE)
+            if not file_path.is_file():
+                raise ValueError(f"UPSTREAMS_FILE not found: {self.UPSTREAMS_FILE}")
+            try:
+                loaded = json.loads(file_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Failed to parse UPSTREAMS_FILE '{self.UPSTREAMS_FILE}': {exc}") from exc
+
+            if isinstance(loaded, dict) and isinstance(loaded.get("upstreams"), list):
+                items = loaded["upstreams"]
+            elif isinstance(loaded, list):
+                items = loaded
+            else:
+                raise ValueError("UPSTREAMS_FILE must contain a JSON array or {'upstreams': [...]}")
+
+            raw_upstreams = [UpstreamConfig.model_validate(item) for item in items]
+
+        if raw_upstreams:
+            seen_names: set[str] = set()
+            resolved: list[UpstreamConfig] = []
+            for item in raw_upstreams:
+                key = item.name.lower()
+                if key in seen_names:
+                    raise ValueError(f"Duplicate upstream channel name: '{item.name}'")
+                seen_names.add(key)
+                resolved.append(self._resolve_upstream_defaults(item))
+            self.UPSTREAMS = resolved
+        else:
+            if not self.BASE_URL:
+                raise ValueError("BASE_URL is required when UPSTREAMS / UPSTREAMS_FILE is not configured")
+            if not self.API_KEYS:
+                raise ValueError("API_KEYS is required when UPSTREAMS / UPSTREAMS_FILE is not configured")
+            self.UPSTREAMS = [
+                self._resolve_upstream_defaults(
+                    UpstreamConfig(
+                        name="default",
+                        base_url=self.BASE_URL,
+                        api_keys=self.API_KEYS,
+                    )
+                )
+            ]
+
+        return self
+
+    def _resolve_upstream_defaults(self, upstream: UpstreamConfig) -> UpstreamConfig:
+        return upstream.model_copy(
+            update={
+                "backend_mode": upstream.backend_mode if upstream.backend_mode is not None else self.BACKEND_MODE,
+                "gemini_include_thoughts": (
+                    upstream.gemini_include_thoughts
+                    if upstream.gemini_include_thoughts is not None
+                    else self.GEMINI_INCLUDE_THOUGHTS
+                ),
+                "anthropic_model_map": (
+                    dict(upstream.anthropic_model_map)
+                    if upstream.anthropic_model_map is not None
+                    else dict(self.ANTHROPIC_MODEL_MAP)
+                ),
+                "global_throttle_interval": (
+                    upstream.global_throttle_interval
+                    if upstream.global_throttle_interval is not None
+                    else self.GLOBAL_THROTTLE_INTERVAL
+                ),
+                "key_throttle_interval": (
+                    upstream.key_throttle_interval
+                    if upstream.key_throttle_interval is not None
+                    else self.KEY_THROTTLE_INTERVAL
+                ),
+                "rpm_cooldown_seconds": (
+                    upstream.rpm_cooldown_seconds
+                    if upstream.rpm_cooldown_seconds is not None
+                    else self.RPM_COOLDOWN_SECONDS
+                ),
+                "rpd_cooldown_seconds": (
+                    upstream.rpd_cooldown_seconds
+                    if upstream.rpd_cooldown_seconds is not None
+                    else self.RPD_COOLDOWN_SECONDS
+                ),
+                "max_rpm_key_retries": (
+                    upstream.max_rpm_key_retries
+                    if upstream.max_rpm_key_retries is not None
+                    else self.MAX_RPM_KEY_RETRIES
+                ),
+                "max_tpm_key_retries": (
+                    upstream.max_tpm_key_retries
+                    if upstream.max_tpm_key_retries is not None
+                    else self.MAX_TPM_KEY_RETRIES
+                ),
+                "max_transient_retries": (
+                    upstream.max_transient_retries
+                    if upstream.max_transient_retries is not None
+                    else self.MAX_TRANSIENT_RETRIES
+                ),
+                "rate_limit_per_model": (
+                    upstream.rate_limit_per_model
+                    if upstream.rate_limit_per_model is not None
+                    else self.RATE_LIMIT_PER_MODEL
+                ),
+                "upstream_read_timeout": (
+                    upstream.upstream_read_timeout
+                    if upstream.upstream_read_timeout is not None
+                    else self.UPSTREAM_READ_TIMEOUT
+                ),
+                "sse_heartbeat_interval": (
+                    upstream.sse_heartbeat_interval
+                    if upstream.sse_heartbeat_interval is not None
+                    else self.SSE_HEARTBEAT_INTERVAL
+                ),
+                "sse_heartbeat_mode": (
+                    upstream.sse_heartbeat_mode
+                    if upstream.sse_heartbeat_mode is not None
+                    else self.SSE_HEARTBEAT_MODE
+                ),
+                "stream_pre_response_wait": (
+                    upstream.stream_pre_response_wait
+                    if upstream.stream_pre_response_wait is not None
+                    else self.STREAM_PRE_RESPONSE_WAIT
+                ),
+            }
+        )
+
+    @property
+    def is_multi_upstream(self) -> bool:
+        return bool(self.UPSTREAMS_FILE) or (
+            self.UPSTREAMS is not None
+            and (len(self.UPSTREAMS) > 1 or self.UPSTREAMS[0].name != "default")
+        )
 
 
 # 优先从环境变量获取,如果没有则从.env文件获取

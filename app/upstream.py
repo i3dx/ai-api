@@ -1,0 +1,1754 @@
+import asyncio
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from itertools import cycle
+import json
+import logging
+import math
+import random
+import re
+import secrets
+import time
+from typing import NoReturn
+
+import anyio
+from fastapi import HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
+import httpx
+
+from app.anthropic import (
+    AnthropicStreamConverter,
+    build_anthropic_error_payload,
+    build_anthropic_ping_frame,
+    format_anthropic_sse,
+)
+from app.config import UpstreamConfig
+from app.gemini import (
+    detect_backend_mode as _detect_backend_mode,
+    prepare_chat_body as _prepare_chat_body,
+    process_stream_line_for_gemini,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MODEL_SCOPE = "__default__"
+MAX_MODEL_SCOPES = 1024
+CLIENT_DISCONNECT_CHECK_INTERVAL = 0.5
+TRANSIENT_RETRY_BASE_DELAY = 2.0
+TRANSIENT_RETRY_MAX_DELAY = 15.0
+LONG_COOLDOWN_KINDS = {"rpd", "tpd"}
+MAX_SHORT_COOLDOWN_BACKOFF_EXP = 4  # 短冷却连续 429 最多翻倍至 2^4 = 16x (且不超过 rpd_cooldown_seconds)
+
+_stream_retry_state: ContextVar[dict | None] = ContextVar("_stream_retry_state", default=None)
+
+_TPD_WORD_RE = re.compile(r"(?<![a-z0-9])tpd(?![a-z0-9])")
+_TPM_WORD_RE = re.compile(r"(?<![a-z0-9])tpm(?![a-z0-9])")
+_RPD_WORD_RE = re.compile(r"(?<![a-z0-9])rpd(?![a-z0-9])")
+_RPM_WORD_RE = re.compile(r"(?<![a-z0-9])(rpm|rps|qps)(?![a-z0-9])")
+_LIMIT_VALUE_RE = re.compile(r"(?<![a-z0-9])limit[:\s=]+(\d[\d,]*)")
+_REQUESTED_VALUE_RE = re.compile(r"(?<![a-z0-9])requested[:\s=]+(\d[\d,]*)")
+
+
+def shuffle_api_keys(keys: list[str]) -> list[str]:
+    """Copy and randomly shuffle API keys once at startup."""
+    shuffled = list(keys)
+    random.shuffle(shuffled)
+    return shuffled
+
+
+def mask_key(api_key: str) -> str:
+    if len(api_key) <= 4:
+        return "***"
+    if len(api_key) <= 8:
+        return f"***{api_key[-2:]}"
+    return f"**********{api_key[-6:]}"
+
+
+def sanitize_log_snippet(text: str | None, max_len: int = 240) -> str:
+    collapsed = " ".join((text or "").split())
+    if not collapsed:
+        return "<empty>"
+    if len(collapsed) <= max_len:
+        return collapsed
+    return f"{collapsed[:max_len]}..."
+
+
+def is_server_error_status(status_code: int) -> bool:
+    return 500 <= status_code < 600
+
+
+def compute_transient_retry_delay(retry_num: int) -> float:
+    exponent = max(0, retry_num - 1)
+    base = min(TRANSIENT_RETRY_MAX_DELAY, TRANSIENT_RETRY_BASE_DELAY * (2 ** exponent))
+    return round(base * random.uniform(0.8, 1.2), 2)
+
+
+def default_openai_error_type(status_code: int) -> str:
+    if status_code == 401:
+        return "authentication_error"
+    if status_code == 403:
+        return "permission_error"
+    if status_code == 429:
+        return "rate_limit_error"
+    if status_code >= 500:
+        return "upstream_error"
+    return "invalid_request_error"
+
+
+def build_openai_error_payload(status_code: int, detail) -> dict:
+    """Normalize FastAPI/upstream error details into standard OpenAI error JSON."""
+    message = None
+    error_type = default_openai_error_type(status_code)
+    code = status_code
+
+    parsed = detail
+    if isinstance(detail, str):
+        try:
+            parsed = json.loads(detail)
+        except json.JSONDecodeError:
+            parsed = detail
+
+    err_obj = None
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        err_obj = parsed[0].get("error") if isinstance(parsed[0].get("error"), dict) else parsed[0]
+    elif isinstance(parsed, dict):
+        err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+
+    if isinstance(err_obj, dict):
+        if isinstance(err_obj.get("message"), str) and err_obj["message"]:
+            message = err_obj["message"]
+        if isinstance(err_obj.get("status"), str) and err_obj["status"]:
+            error_type = err_obj["status"]
+        elif isinstance(err_obj.get("type"), str) and err_obj["type"]:
+            error_type = err_obj["type"]
+        if err_obj.get("code") is not None:
+            code = err_obj["code"]
+
+    if not message:
+        message = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
+
+    return {
+        "error": {
+            "message": message,
+            "type": error_type,
+            "param": None,
+            "code": code,
+        }
+    }
+
+
+def _is_single_request_oversize(text_lower: str) -> bool:
+    if any(
+        k in text_lower
+        for k in [
+            "request too large",
+            "tokens must be reduced",
+            "reduce your prompt",
+            "maximum context length",
+            "context_length_exceeded",
+            "prompt is too long",
+            "input is too long",
+            "exceeds the maximum number of tokens",
+            "token count exceeds",
+        ]
+    ):
+        return True
+
+    limit_match = _LIMIT_VALUE_RE.search(text_lower)
+    req_match = _REQUESTED_VALUE_RE.search(text_lower)
+    if limit_match and req_match:
+        try:
+            limit_val = int(limit_match.group(1).replace(",", ""))
+            req_val = int(req_match.group(1).replace(",", ""))
+            if limit_val > 0 and req_val > limit_val:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def classify_429(response_text: str) -> str:
+    """
+    解析 429 响应体，区分限流类型：
+      'request_too_large' - 单次请求超过模型/速率上限（换 key 无效，立即失败）
+      'quota_exhausted'   - 账单/硬配额耗尽（换 key 无意义，立即失败）
+      'tpd'               - 每日 Token 用量超限（跨项目 key 可能有效，长冷却 + 有限次换 key）
+      'tpm'               - 每分钟 Token 用量超限（跨项目 key 可能有效，短冷却 + 有限次换 key）
+      'rpd'               - 每日请求数超限（换 key 有效，长冷却）
+      'rpm'               - 每分钟/每秒请求频率超限或通用资源限流（换 key 有效，短冷却）
+      'unknown'           - 无法判断，不继续轮询，直接将结果返回下游
+    """
+    text_lower = response_text.lower()
+
+    if _is_single_request_oversize(text_lower):
+        return "request_too_large"
+
+    if _TPD_WORD_RE.search(text_lower) or any(
+        k in text_lower
+        for k in [
+            "tokens per day",
+            "tokens_per_day",
+            "tokensperday",
+            "daily token",
+        ]
+    ):
+        return "tpd"
+
+    if _TPM_WORD_RE.search(text_lower) or any(
+        k in text_lower
+        for k in [
+            "tokens per",
+            "tokens_per",
+            "tokensper",
+            "token limit",
+            "token quota",
+            "input_token",
+            "output_token",
+            "input token",
+            "output token",
+        ]
+    ):
+        return "tpm"
+
+    if _RPD_WORD_RE.search(text_lower) or any(
+        k in text_lower
+        for k in [
+            "requests per day",
+            "requests_per_day",
+            "requestsperday",
+            "requests per 24",
+            "daily request",
+            "daily limit",
+            "requests today",
+            "per day",
+            "per_day",
+        ]
+    ):
+        return "rpd"
+
+    if _RPM_WORD_RE.search(text_lower) or any(
+        k in text_lower
+        for k in [
+            "requests per minute",
+            "requests_per_minute",
+            "requestsperminute",
+            "requests per second",
+            "requests_per_second",
+            "requestspersecond",
+            "rate limit",
+            "rate_limit_exceeded",
+            "too many requests",
+            "free_tier_requests",
+        ]
+    ):
+        return "rpm"
+
+    if any(
+        k in text_lower
+        for k in [
+            "insufficient_quota",
+            "exceeded your current quota",
+            "billing",
+            "credit",
+            "spending limit",
+            "spending_limit",
+            "hard limit",
+            "hard_limit",
+        ]
+    ):
+        return "quota_exhausted"
+
+    if any(
+        k in text_lower
+        for k in [
+            "resource has been exhausted",
+            "resource exhausted",
+            "resource_exhausted",
+        ]
+    ):
+        return "rpm"
+
+    return "unknown"
+
+
+def parse_retry_after_seconds(headers) -> float | None:
+    raw = headers.get("retry-after") if headers else None
+    if not raw:
+        return None
+    val = str(raw).strip()
+    try:
+        seconds = float(val)
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = dt.timestamp() - time.time()
+        if math.isfinite(delta) and delta > 0:
+            return delta
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _normalize_model_label(model: str | None) -> str:
+    if not isinstance(model, str):
+        return DEFAULT_MODEL_SCOPE
+    cleaned = model.strip().lower()
+    return cleaned or DEFAULT_MODEL_SCOPE
+
+
+def normalize_model_name(body: dict | None) -> str:
+    if not isinstance(body, dict):
+        return DEFAULT_MODEL_SCOPE
+    return _normalize_model_label(body.get("model"))
+
+
+async def _close_stream_resources(
+    response,
+    client: httpx.AsyncClient | None,
+    owns_client: bool,
+) -> None:
+    with anyio.CancelScope(shield=True):
+        try:
+            if response is not None:
+                await response.aclose()
+        finally:
+            if owns_client and client is not None:
+                await client.aclose()
+
+
+async def _is_request_disconnected(request: Request | None) -> bool:
+    if request is None:
+        return False
+    checker = getattr(request, "is_disconnected", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(await checker())
+    except Exception:
+        return False
+
+
+class UpstreamRuntime:
+    """Isolated runtime state (keys, throttling, cooldowns, retries, streaming) for a single upstream."""
+
+    def __init__(
+        self,
+        cfg: UpstreamConfig,
+        http_client_getter: Callable[[], tuple[httpx.AsyncClient, bool]],
+    ):
+        self.config = cfg
+        self.name = cfg.name
+        self.base_url = cfg.base_url.rstrip("/")
+        self.api_keys = shuffle_api_keys(cfg.api_keys)
+        self.backend_mode = cfg.backend_mode
+        self.gemini_include_thoughts = bool(cfg.gemini_include_thoughts)
+        self.anthropic_model_map = dict(cfg.anthropic_model_map or {})
+        self.global_throttle_interval = float(cfg.global_throttle_interval or 0.0)
+        self.key_throttle_interval = float(cfg.key_throttle_interval or 0.0)
+        self.rpm_cooldown_seconds = float(cfg.rpm_cooldown_seconds or 0.0)
+        self.rpd_cooldown_seconds = float(cfg.rpd_cooldown_seconds or 0.0)
+        self.max_rpm_key_retries = int(cfg.max_rpm_key_retries or 0)
+        self.max_tpm_key_retries = int(cfg.max_tpm_key_retries or 0)
+        self.max_transient_retries = int(cfg.max_transient_retries or 0)
+        self.rate_limit_per_model = bool(cfg.rate_limit_per_model)
+        self.upstream_read_timeout = float(cfg.upstream_read_timeout or 600.0)
+        self.sse_heartbeat_interval = float(cfg.sse_heartbeat_interval or 0.0)
+        self.sse_heartbeat_mode = str(cfg.sse_heartbeat_mode or "comment").strip().lower()
+        self.stream_pre_response_wait = float(cfg.stream_pre_response_wait or 0.0)
+
+        self._http_client_getter = http_client_getter
+
+        # Per-upstream isolated scheduling / throttling / cooldown state
+        self.model_key_cycles: OrderedDict[str, tuple[tuple[str, ...], Iterator[str]]] = OrderedDict()
+        self.key_lock = asyncio.Lock()
+        self.global_last_send_time: float | None = None
+        self.key_last_send_time: dict[tuple[str, str], float] = {}
+        self.global_throttle_lock = asyncio.Lock()
+        self.key_throttle_locks: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
+        self.key_rpm_cooldown_until: dict[tuple[str, str], float] = {}
+        self.key_cooldown_kinds: dict[tuple[str, str], str] = {}
+        self.key_consecutive_429: dict[tuple[str, str], int] = {}
+
+    def build_timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(
+            connect=15.0,
+            read=self.upstream_read_timeout,
+            write=60.0,
+            pool=30.0,
+        )
+
+    def detect_backend_mode(self, body: dict) -> str:
+        return _detect_backend_mode(body, backend_mode=self.backend_mode)
+
+    def prepare_chat_body(self, body: dict) -> dict:
+        return _prepare_chat_body(
+            body,
+            backend_mode=self.backend_mode,
+            include_thoughts=self.gemini_include_thoughts,
+        )
+
+    def _normalize_scope_model(self, model: str | None) -> str:
+        if not self.rate_limit_per_model:
+            return DEFAULT_MODEL_SCOPE
+        return _normalize_model_label(model)
+
+    def _format_scope_log(self, raw_model: str | None, scope_model: str) -> str:
+        req_model = _normalize_model_label(raw_model)
+        if self.rate_limit_per_model:
+            return f"upstream={self.name}, model={scope_model}"
+        if req_model != DEFAULT_MODEL_SCOPE:
+            return f"upstream={self.name}, scope=account, model={req_model}"
+        return f"upstream={self.name}, scope=account"
+
+    def _get_model_key_cycle(self, model: str) -> Iterator[str]:
+        keys_snapshot = tuple(self.api_keys)
+        entry = self.model_key_cycles.get(model)
+        if entry is not None and entry[0] == keys_snapshot:
+            self.model_key_cycles.move_to_end(model)
+            return entry[1]
+        it = cycle(keys_snapshot)
+        self.model_key_cycles[model] = (keys_snapshot, it)
+        self.model_key_cycles.move_to_end(model)
+        while len(self.model_key_cycles) > MAX_MODEL_SCOPES:
+            self.model_key_cycles.popitem(last=False)
+        return it
+
+    def _get_throttle_lock(self, scope: tuple[str, str]) -> asyncio.Lock:
+        lock = self.key_throttle_locks.get(scope)
+        if lock is not None:
+            self.key_throttle_locks.move_to_end(scope)
+            return lock
+        lock = asyncio.Lock()
+        self.key_throttle_locks[scope] = lock
+        max_entries = max(MAX_MODEL_SCOPES, len(self.api_keys) * MAX_MODEL_SCOPES)
+        if len(self.key_throttle_locks) > max_entries:
+            for oldest_scope in list(self.key_throttle_locks.keys()):
+                if oldest_scope == scope:
+                    continue
+                oldest_lock = self.key_throttle_locks[oldest_scope]
+                if not oldest_lock.locked():
+                    self.key_throttle_locks.pop(oldest_scope, None)
+                    self.key_last_send_time.pop(oldest_scope, None)
+                    if len(self.key_throttle_locks) <= max_entries:
+                        break
+        return lock
+
+    def _reset_key_429_streak(self, api_key: str, model: str = DEFAULT_MODEL_SCOPE) -> None:
+        norm_model = self._normalize_scope_model(model)
+        self.key_consecutive_429.pop((api_key, norm_model), None)
+
+    def mark_key_cooldown(
+        self,
+        api_key: str,
+        kind: str = "rpm",
+        retry_after_seconds: float | None = None,
+        model: str = DEFAULT_MODEL_SCOPE,
+    ) -> float:
+        norm_model = self._normalize_scope_model(model)
+        scope = (api_key, norm_model)
+        scope_label = self._format_scope_log(model, norm_model)
+        default_cooldown = (
+            self.rpd_cooldown_seconds if kind in LONG_COOLDOWN_KINDS else self.rpm_cooldown_seconds
+        )
+        streak = self.key_consecutive_429.get(scope, 0) + 1
+
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            cooldown = retry_after_seconds
+        elif kind not in LONG_COOLDOWN_KINDS and default_cooldown > 0:
+            multiplier = 2 ** min(streak - 1, MAX_SHORT_COOLDOWN_BACKOFF_EXP)
+            cooldown = default_cooldown * multiplier
+            if self.rpd_cooldown_seconds > 0:
+                cooldown = min(cooldown, max(default_cooldown, self.rpd_cooldown_seconds))
+        else:
+            cooldown = default_cooldown
+
+        if cooldown <= 0:
+            self.key_rpm_cooldown_until.pop(scope, None)
+            self.key_cooldown_kinds.pop(scope, None)
+            self.key_consecutive_429.pop(scope, None)
+            return 0.0
+
+        now = time.monotonic()
+        new_expire = now + cooldown
+        existing_expire = self.key_rpm_cooldown_until.get(scope)
+        existing_kind = self.key_cooldown_kinds.get(scope)
+
+        if (
+            existing_expire is not None
+            and existing_expire > now
+            and existing_expire > new_expire
+            and kind not in LONG_COOLDOWN_KINDS
+        ):
+            return existing_expire - now
+
+        self.key_consecutive_429[scope] = streak
+        self.key_rpm_cooldown_until[scope] = new_expire
+        if (
+            existing_expire is not None
+            and existing_expire > now
+            and existing_kind in LONG_COOLDOWN_KINDS
+            and kind not in LONG_COOLDOWN_KINDS
+        ):
+            self.key_cooldown_kinds[scope] = existing_kind
+        else:
+            self.key_cooldown_kinds[scope] = kind
+
+        max_entries = max(MAX_MODEL_SCOPES, len(self.api_keys) * MAX_MODEL_SCOPES)
+        if len(self.key_rpm_cooldown_until) > max_entries:
+            expired_scopes = [s for s, exp in self.key_rpm_cooldown_until.items() if exp <= now]
+            for s in expired_scopes:
+                self.key_rpm_cooldown_until.pop(s, None)
+                self.key_cooldown_kinds.pop(s, None)
+                self.key_consecutive_429.pop(s, None)
+            while len(self.key_rpm_cooldown_until) > max_entries:
+                oldest_scope = min(
+                    self.key_rpm_cooldown_until, key=lambda s: self.key_rpm_cooldown_until[s]
+                )
+                self.key_rpm_cooldown_until.pop(oldest_scope, None)
+                self.key_cooldown_kinds.pop(oldest_scope, None)
+                self.key_consecutive_429.pop(oldest_scope, None)
+
+        streak_info = f", streak={streak}" if streak > 1 else ""
+        logger.info(
+            f"Key {mask_key(api_key)} ({scope_label}) marked {kind.upper()} cooldown for {cooldown:.1f}s{streak_info}"
+        )
+        return cooldown
+
+    def _min_remaining_cooldown_seconds(self, model: str = DEFAULT_MODEL_SCOPE) -> float:
+        if not self.api_keys:
+            return 0.0
+        norm_model = self._normalize_scope_model(model)
+        now = time.monotonic()
+        return min(
+            max(0.0, self.key_rpm_cooldown_until.get((key, norm_model), 0.0) - now)
+            for key in self.api_keys
+        )
+
+    def _all_keys_in_cooldown(self, model: str = DEFAULT_MODEL_SCOPE) -> bool:
+        if not self.api_keys:
+            return False
+        norm_model = self._normalize_scope_model(model)
+        now = time.monotonic()
+        return all(
+            (expire := self.key_rpm_cooldown_until.get((key, norm_model))) is not None
+            and now < expire
+            for key in self.api_keys
+        )
+
+    def _has_available_key(self, excluded_keys: set[str], model: str = DEFAULT_MODEL_SCOPE) -> bool:
+        if len(excluded_keys) >= len(self.api_keys):
+            return False
+        norm_model = self._normalize_scope_model(model)
+        now = time.monotonic()
+        for candidate in self.api_keys:
+            if candidate in excluded_keys:
+                continue
+            expire = self.key_rpm_cooldown_until.get((candidate, norm_model))
+            if expire is None or now >= expire:
+                return True
+        return False
+
+    def _is_scope_in_cooldown(self, api_key: str, norm_model: str) -> bool:
+        scope = (api_key, norm_model)
+        expire = self.key_rpm_cooldown_until.get(scope)
+        if expire is None:
+            return False
+        if time.monotonic() >= expire:
+            self.key_rpm_cooldown_until.pop(scope, None)
+            self.key_cooldown_kinds.pop(scope, None)
+            return False
+        return True
+
+    async def enforce_throttle(self, api_key: str, model: str = DEFAULT_MODEL_SCOPE) -> bool:
+        norm_model = self._normalize_scope_model(model)
+        scope = (api_key, norm_model)
+        scope_label = self._format_scope_log(model, norm_model)
+        key_lock_item = self._get_throttle_lock(scope)
+        async with key_lock_item:
+            if self._is_scope_in_cooldown(api_key, norm_model):
+                return False
+
+            if self.key_throttle_interval > 0 and scope in self.key_last_send_time:
+                now = time.monotonic()
+                key_wait = (self.key_last_send_time[scope] + self.key_throttle_interval) - now
+                if key_wait > 0:
+                    logger.info(
+                        f"Key throttle: waiting {key_wait:.2f}s for key {mask_key(api_key)} ({scope_label})"
+                    )
+                    await asyncio.sleep(key_wait)
+                    if self._is_scope_in_cooldown(api_key, norm_model):
+                        return False
+
+            async with self.global_throttle_lock:
+                now = time.monotonic()
+                send_at = now
+                if self.global_last_send_time is not None and self.global_throttle_interval > 0:
+                    send_at = max(send_at, self.global_last_send_time + self.global_throttle_interval)
+                self.global_last_send_time = send_at
+                global_wait = send_at - now
+
+            if global_wait > 0:
+                logger.info(
+                    f"Global throttle: waiting {global_wait:.2f}s before request with key {mask_key(api_key)} ({scope_label})"
+                )
+                await asyncio.sleep(global_wait)
+                if self._is_scope_in_cooldown(api_key, norm_model):
+                    return False
+
+            self.key_last_send_time[scope] = time.monotonic()
+            return True
+
+    async def _pick_next_key(
+        self,
+        excluded_keys: set[str],
+        model: str = DEFAULT_MODEL_SCOPE,
+    ) -> str | None:
+        if len(excluded_keys) >= len(self.api_keys):
+            return None
+        norm_model = self._normalize_scope_model(model)
+        now = time.monotonic()
+        async with self.key_lock:
+            cycle_iter = self._get_model_key_cycle(norm_model)
+            for _ in range(len(self.api_keys)):
+                candidate = next(cycle_iter)
+                if candidate in excluded_keys:
+                    continue
+                scope = (candidate, norm_model)
+                expire = self.key_rpm_cooldown_until.get(scope)
+                if expire is None or now >= expire:
+                    if expire is not None:
+                        self.key_rpm_cooldown_until.pop(scope, None)
+                        self.key_cooldown_kinds.pop(scope, None)
+                    return candidate
+        return None
+
+    def _build_rate_limit_http_exception(
+        self,
+        response_text: str,
+        headers,
+        model: str = DEFAULT_MODEL_SCOPE,
+        api_key: str | None = None,
+    ) -> HTTPException:
+        retry_after_header = headers.get("retry-after") if headers else None
+        fallback_retry_after = str(retry_after_header) if retry_after_header else None
+        if not fallback_retry_after and api_key is not None:
+            norm_model = self._normalize_scope_model(model)
+            expire = self.key_rpm_cooldown_until.get((api_key, norm_model))
+            if expire is not None:
+                rem = expire - time.monotonic()
+                if rem > 0:
+                    fallback_retry_after = str(math.ceil(rem))
+        return HTTPException(
+            status_code=429,
+            detail=response_text
+            or (
+                f"Rate limit exceeded. Please retry after {fallback_retry_after}s."
+                if fallback_retry_after
+                else "Rate limit exceeded."
+            ),
+            headers={"Retry-After": fallback_retry_after} if fallback_retry_after else None,
+        )
+
+    def _raise_all_keys_exhausted(
+        self,
+        is_stream: bool,
+        model: str = DEFAULT_MODEL_SCOPE,
+    ) -> NoReturn:
+        norm_model = self._normalize_scope_model(model)
+        min_remaining = self._min_remaining_cooldown_seconds(model=norm_model)
+        headers = {"Retry-After": str(math.ceil(min_remaining))} if min_remaining > 0 else None
+        suffix = " for streaming" if is_stream else ""
+        model_info = f" for model '{norm_model}'" if norm_model != DEFAULT_MODEL_SCOPE else ""
+        logger.error(
+            f"[upstream={self.name}] All {len(self.api_keys)} API keys exhausted{suffix}{model_info}."
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"All {len(self.api_keys)} API keys in upstream '{self.name}' are rate limited"
+                f"{model_info}. Please try again later."
+            ),
+            headers=headers,
+        )
+
+    def _handle_upstream_error_response(
+        self,
+        status_code: int,
+        response_text: str,
+        headers,
+        api_key: str,
+        key_issue_tried: set[str],
+        transient_attempts: int,
+        tpm_attempts: int,
+        rpm_attempts: int,
+        is_stream: bool,
+        model: str = DEFAULT_MODEL_SCOPE,
+    ) -> tuple[int, int, int, float]:
+        prefix = "[Stream] " if is_stream else ""
+        norm_model = self._normalize_scope_model(model)
+        scope_label = self._format_scope_log(model, norm_model)
+
+        if status_code == 429:
+            kind = classify_429(response_text)
+            retry_after_header = headers.get("retry-after") if headers else None
+            snippet = sanitize_log_snippet(response_text)
+
+            if kind == "request_too_large":
+                logger.warning(
+                    f"{prefix}Single request exceeds token/size limit with key {mask_key(api_key)} "
+                    f"({scope_label}); stopping key rotation: {snippet}"
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail=response_text or "Request exceeds token limit.",
+                    headers={"Retry-After": str(retry_after_header)} if retry_after_header else None,
+                )
+
+            if kind == "quota_exhausted":
+                retry_after_log = f" Retry-After: {retry_after_header}s." if retry_after_header else ""
+                logger.warning(
+                    f"{prefix}Quota/billing exhausted with key {mask_key(api_key)} ({scope_label})."
+                    f"{retry_after_log} Stopping key rotation: {snippet}"
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail=response_text or "Quota/billing exhausted.",
+                    headers={"Retry-After": str(retry_after_header)} if retry_after_header else None,
+                )
+
+            if kind in {"tpm", "tpd"}:
+                applied_cooldown = self.mark_key_cooldown(
+                    api_key,
+                    kind=kind,
+                    retry_after_seconds=parse_retry_after_seconds(headers),
+                    model=model,
+                )
+                key_issue_tried.add(api_key)
+                next_tpm = tpm_attempts + 1
+                if next_tpm <= self.max_tpm_key_retries and self._has_available_key(
+                    key_issue_tried, model=model
+                ):
+                    logger.warning(
+                        f"{prefix}{kind.upper()} limit reached with key {mask_key(api_key)} "
+                        f"({scope_label}, key-switch {next_tpm}/{self.max_tpm_key_retries}, "
+                        f"{len(key_issue_tried)}/{len(self.api_keys)} keys tried); rotating to next key: {snippet}"
+                    )
+                    return transient_attempts, next_tpm, rpm_attempts, 0.0
+
+                logger.warning(
+                    f"{prefix}{kind.upper()} limit persisted with key {mask_key(api_key)} "
+                    f"({scope_label}, {len(key_issue_tried)}/{len(self.api_keys)} keys tried, "
+                    f"max TPM switches={self.max_tpm_key_retries}); stopping key rotation: {snippet}"
+                )
+                fallback_retry_after = (
+                    str(retry_after_header)
+                    if retry_after_header
+                    else (str(math.ceil(applied_cooldown)) if applied_cooldown > 0 else None)
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail=response_text
+                    or (
+                        f"Token quota exceeded. Please retry after {fallback_retry_after}s."
+                        if fallback_retry_after
+                        else "Token quota exceeded."
+                    ),
+                    headers={"Retry-After": fallback_retry_after} if fallback_retry_after else None,
+                )
+
+            if kind in {"rpm", "rpd"}:
+                applied_cooldown = self.mark_key_cooldown(
+                    api_key,
+                    kind=kind,
+                    retry_after_seconds=parse_retry_after_seconds(headers),
+                    model=model,
+                )
+                key_issue_tried.add(api_key)
+                next_rpm = rpm_attempts + 1
+                if next_rpm <= self.max_rpm_key_retries and self._has_available_key(
+                    key_issue_tried, model=model
+                ):
+                    logger.warning(
+                        f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
+                        f"({scope_label}, key-switch {next_rpm}/{self.max_rpm_key_retries}, "
+                        f"{len(key_issue_tried)}/{len(self.api_keys)} keys tried); rotating to next key: {snippet}"
+                    )
+                    return transient_attempts, tpm_attempts, next_rpm, 0.0
+
+                if self._all_keys_in_cooldown(model=model):
+                    logger.warning(
+                        f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
+                        f"({scope_label}, {len(key_issue_tried)}/{len(self.api_keys)} keys tried): {snippet}"
+                    )
+                    self._raise_all_keys_exhausted(is_stream=is_stream, model=model)
+
+                logger.warning(
+                    f"{prefix}{kind.upper()} rate limit persisted with key {mask_key(api_key)} "
+                    f"({scope_label}, {len(key_issue_tried)}/{len(self.api_keys)} keys tried, "
+                    f"max RPM switches={self.max_rpm_key_retries}); stopping key rotation: {snippet}"
+                )
+                fallback_retry_after = (
+                    str(retry_after_header)
+                    if retry_after_header
+                    else (str(math.ceil(applied_cooldown)) if applied_cooldown > 0 else None)
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail=response_text
+                    or (
+                        f"Rate limit exceeded. Please retry after {fallback_retry_after}s."
+                        if fallback_retry_after
+                        else "Rate limit exceeded."
+                    ),
+                    headers={"Retry-After": fallback_retry_after} if fallback_retry_after else None,
+                )
+
+            logger.warning(
+                f"{prefix}Unclassified 429 with key {mask_key(api_key)} ({scope_label}); "
+                f"returning upstream response without retrying: {snippet}"
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=response_text,
+                headers={"Retry-After": str(retry_after_header)} if retry_after_header else None,
+            )
+
+        if is_server_error_status(status_code):
+            key_issue_tried.add(api_key)
+            next_transient = transient_attempts + 1
+            if next_transient <= self.max_transient_retries and self._has_available_key(
+                key_issue_tried, model=model
+            ):
+                delay = compute_transient_retry_delay(next_transient)
+                logger.warning(
+                    f"{prefix}HTTP {status_code} (server error, {scope_label}, "
+                    f"key-switch {next_transient}/{self.max_transient_retries}, "
+                    f"{len(key_issue_tried)}/{len(self.api_keys)} keys tried, wait {delay:.2f}s) "
+                    f"with key {mask_key(api_key)}: {sanitize_log_snippet(response_text)}"
+                )
+                return next_transient, tpm_attempts, rpm_attempts, delay
+
+            logger.error(
+                f"{prefix}HTTP {status_code} persisted ({scope_label}) with key {mask_key(api_key)} "
+                f"({len(key_issue_tried)}/{len(self.api_keys)} keys tried, max retries={self.max_transient_retries}): "
+                f"{sanitize_log_snippet(response_text)}"
+            )
+            raise HTTPException(status_code=status_code, detail=response_text)
+
+        logger.error(
+            f"{prefix}Non-recoverable HTTP {status_code} ({scope_label}) with key {mask_key(api_key)}: "
+            f"{response_text[:200]}"
+        )
+        raise HTTPException(status_code=status_code, detail=response_text)
+
+    def _format_stream_error_payload(self, exc: object) -> dict:
+        if isinstance(exc, HTTPException):
+            return build_openai_error_payload(exc.status_code, exc.detail)
+        err_detail = str(exc) or (
+            f"read timeout after {self.upstream_read_timeout:g}s"
+            if isinstance(exc, httpx.ReadTimeout)
+            else type(exc).__name__
+        )
+        status_code = 504 if isinstance(exc, httpx.ReadTimeout) else 502
+        return build_openai_error_payload(status_code, f"Streaming interrupted: {err_detail}")
+
+    def _format_anthropic_stream_error_payload(self, exc: object) -> dict:
+        if isinstance(exc, HTTPException):
+            return build_anthropic_error_payload(exc.status_code, exc.detail)
+        err_detail = str(exc) or (
+            f"read timeout after {self.upstream_read_timeout:g}s"
+            if isinstance(exc, httpx.ReadTimeout)
+            else type(exc).__name__
+        )
+        status_code = 504 if isinstance(exc, httpx.ReadTimeout) else 502
+        return build_anthropic_error_payload(status_code, f"Streaming interrupted: {err_detail}")
+
+    def _build_sse_heartbeat_frame(self, model: str, stream_id: str) -> str:
+        if self.sse_heartbeat_mode == "empty_delta":
+            payload = {
+                "id": stream_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": None,
+                    }
+                ],
+            }
+            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        return ": keep-alive\n\n"
+
+    async def call_with_retry(self, path: str, body: dict | None = None, method: str = "POST"):
+        model = normalize_model_name(body)
+        scope_label = self._format_scope_log(model, self._normalize_scope_model(model))
+        key_issue_tried: set[str] = set()
+        transient_attempts = 0
+        tpm_attempts = 0
+        rpm_attempts = 0
+        attempt = 0
+        pending_delay = 0.0
+        last_transient_exc: HTTPException | None = None
+        last_rate_limit_exc: HTTPException | None = None
+
+        while True:
+            api_key = await self._pick_next_key(key_issue_tried, model=model)
+            if api_key is None:
+                break
+
+            if pending_delay > 0:
+                await asyncio.sleep(pending_delay)
+                pending_delay = 0.0
+
+            attempt += 1
+            logger.info(f"Using API key (attempt {attempt}, {scope_label}): {mask_key(api_key)}")
+            client, owns_client = self._http_client_getter()
+
+            try:
+                if not await self.enforce_throttle(api_key, model=model):
+                    logger.info(
+                        f"Key {mask_key(api_key)} ({scope_label}) entered cooldown while waiting; skipping request."
+                    )
+                    key_issue_tried.add(api_key)
+                    continue
+
+                url = f"{self.base_url}{path}"
+                headers = {
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                }
+                req_timeout = self.build_timeout()
+                if method.upper() == "GET":
+                    response = await client.get(url, headers=headers, timeout=req_timeout)
+                else:
+                    response = await client.post(url, json=body, headers=headers, timeout=req_timeout)
+
+                if response.status_code == 200:
+                    self._reset_key_429_streak(api_key, model=model)
+                    logger.info(f"Request successful with key {mask_key(api_key)} ({scope_label})")
+                    try:
+                        return response.json()
+                    except ValueError as exc:
+                        logger.error(
+                            f"Upstream returned invalid JSON ({scope_label}) with key {mask_key(api_key)}: {exc}"
+                        )
+                        raise HTTPException(
+                            status_code=502,
+                            detail="Invalid JSON response received from upstream.",
+                        )
+
+                transient_attempts, tpm_attempts, rpm_attempts, delay = self._handle_upstream_error_response(
+                    response.status_code,
+                    response.text,
+                    response.headers,
+                    api_key,
+                    key_issue_tried,
+                    transient_attempts,
+                    tpm_attempts,
+                    rpm_attempts,
+                    is_stream=False,
+                    model=model,
+                )
+                if is_server_error_status(response.status_code):
+                    last_transient_exc = HTTPException(
+                        status_code=response.status_code,
+                        detail=response.text,
+                    )
+                    last_rate_limit_exc = None
+                elif response.status_code == 429:
+                    last_transient_exc = None
+                    last_rate_limit_exc = self._build_rate_limit_http_exception(
+                        response.text,
+                        response.headers,
+                        model=model,
+                        api_key=api_key,
+                    )
+                else:
+                    last_transient_exc = None
+                    last_rate_limit_exc = None
+                pending_delay = delay
+
+            except HTTPException:
+                raise
+
+            except asyncio.CancelledError:
+                raise
+
+            except httpx.ReadTimeout as e:
+                timeout_detail = str(e) or f"read timeout after {self.upstream_read_timeout:g}s"
+                logger.error(
+                    f"Upstream read timeout ({self.upstream_read_timeout:g}s, {scope_label}) "
+                    f"with key {mask_key(api_key)}: {timeout_detail}"
+                )
+                raise HTTPException(status_code=504, detail=f"Upstream request timed out: {timeout_detail}")
+
+            except Exception as e:
+                key_issue_tried.add(api_key)
+                transient_attempts += 1
+                err_detail = str(e) or type(e).__name__
+                err_exc = HTTPException(status_code=502, detail=f"Upstream request failed: {err_detail}")
+                logger.error(f"Unexpected error ({scope_label}) with key {mask_key(api_key)}: {err_detail}")
+                if transient_attempts > self.max_transient_retries or not self._has_available_key(
+                    key_issue_tried, model=model
+                ):
+                    raise err_exc
+                last_transient_exc = err_exc
+                last_rate_limit_exc = None
+                pending_delay = compute_transient_retry_delay(transient_attempts)
+
+            finally:
+                if owns_client:
+                    with anyio.CancelScope(shield=True):
+                        await client.aclose()
+
+        if last_transient_exc is not None:
+            raise last_transient_exc
+        if last_rate_limit_exc is not None and not self._all_keys_in_cooldown(model=model):
+            raise last_rate_limit_exc
+        self._raise_all_keys_exhausted(is_stream=False, model=model)
+
+    async def call_streaming_with_retry(self, path: str, body: dict):
+        model = normalize_model_name(body)
+        scope_label = self._format_scope_log(model, self._normalize_scope_model(model))
+        shared_state = _stream_retry_state.get()
+        if shared_state is not None:
+            key_issue_tried: set[str] = shared_state["key_issue_tried"]
+            transient_attempts: int = shared_state["transient_attempts"]
+            tpm_attempts: int = shared_state["tpm_attempts"]
+            rpm_attempts: int = shared_state["rpm_attempts"]
+            attempt: int = shared_state["attempt"]
+            pending_delay: float = shared_state["pending_delay"]
+            last_transient_exc: HTTPException | None = shared_state["last_transient_exc"]
+            last_rate_limit_exc: HTTPException | None = shared_state["last_rate_limit_exc"]
+        else:
+            key_issue_tried = set()
+            transient_attempts = 0
+            tpm_attempts = 0
+            rpm_attempts = 0
+            attempt = 0
+            pending_delay = 0.0
+            last_transient_exc = None
+            last_rate_limit_exc = None
+
+        def _sync_shared_state() -> None:
+            if shared_state is not None:
+                shared_state["transient_attempts"] = transient_attempts
+                shared_state["tpm_attempts"] = tpm_attempts
+                shared_state["rpm_attempts"] = rpm_attempts
+                shared_state["attempt"] = attempt
+                shared_state["pending_delay"] = pending_delay
+                shared_state["last_transient_exc"] = last_transient_exc
+                shared_state["last_rate_limit_exc"] = last_rate_limit_exc
+
+        while True:
+            api_key = await self._pick_next_key(key_issue_tried, model=model)
+            if api_key is None:
+                break
+
+            if pending_delay > 0:
+                await asyncio.sleep(pending_delay)
+                pending_delay = 0.0
+                _sync_shared_state()
+
+            attempt += 1
+            _sync_shared_state()
+            logger.info(f"Using API key (stream, attempt {attempt}, {scope_label}): {mask_key(api_key)}")
+            client, owns_client = self._http_client_getter()
+            response = None
+
+            try:
+                if not await self.enforce_throttle(api_key, model=model):
+                    await _close_stream_resources(response, client, owns_client)
+                    logger.info(
+                        f"Key {mask_key(api_key)} ({scope_label}) entered cooldown while waiting; skipping streaming request."
+                    )
+                    key_issue_tried.add(api_key)
+                    continue
+
+                url = f"{self.base_url}{path}"
+                request = client.build_request(
+                    "POST",
+                    url,
+                    json=body,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    timeout=self.build_timeout(),
+                )
+                response = await client.send(request, stream=True)
+
+                if response.status_code == 200:
+                    self._reset_key_429_streak(api_key, model=model)
+                    logger.info(f"Streaming request successful with key {mask_key(api_key)} ({scope_label})")
+                    pending_delay = 0.0
+                    last_transient_exc = None
+                    last_rate_limit_exc = None
+                    _sync_shared_state()
+                    return response, client, owns_client, api_key
+
+                status_code = response.status_code
+                resp_headers = response.headers
+                error_body = await response.aread()
+                await _close_stream_resources(response, client, owns_client)
+                response = None
+                owns_client = False
+                error_text = error_body.decode(errors="replace")
+
+                transient_attempts, tpm_attempts, rpm_attempts, delay = self._handle_upstream_error_response(
+                    status_code,
+                    error_text,
+                    resp_headers,
+                    api_key,
+                    key_issue_tried,
+                    transient_attempts,
+                    tpm_attempts,
+                    rpm_attempts,
+                    is_stream=True,
+                    model=model,
+                )
+                if is_server_error_status(status_code):
+                    last_transient_exc = HTTPException(status_code=status_code, detail=error_text)
+                    last_rate_limit_exc = None
+                elif status_code == 429:
+                    last_transient_exc = None
+                    last_rate_limit_exc = self._build_rate_limit_http_exception(
+                        error_text,
+                        resp_headers,
+                        model=model,
+                        api_key=api_key,
+                    )
+                else:
+                    last_transient_exc = None
+                    last_rate_limit_exc = None
+                pending_delay = delay
+                _sync_shared_state()
+
+            except HTTPException:
+                _sync_shared_state()
+                await _close_stream_resources(response, client, owns_client)
+                raise
+
+            except httpx.ReadTimeout as e:
+                _sync_shared_state()
+                await _close_stream_resources(response, client, owns_client)
+                timeout_detail = str(e) or f"read timeout after {self.upstream_read_timeout:g}s"
+                logger.error(
+                    f"[Stream] Upstream read timeout ({self.upstream_read_timeout:g}s, {scope_label}) "
+                    f"with key {mask_key(api_key)}: {timeout_detail}"
+                )
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"Upstream streaming request timed out: {timeout_detail}",
+                )
+
+            except asyncio.CancelledError:
+                _sync_shared_state()
+                await _close_stream_resources(response, client, owns_client)
+                raise
+
+            except Exception as e:
+                await _close_stream_resources(response, client, owns_client)
+                key_issue_tried.add(api_key)
+                transient_attempts += 1
+                err_detail = str(e) or type(e).__name__
+                err_exc = HTTPException(
+                    status_code=502,
+                    detail=f"Upstream streaming request failed: {err_detail}",
+                )
+                logger.error(
+                    f"Unexpected streaming error ({scope_label}) with key {mask_key(api_key)}: {err_detail}"
+                )
+                if transient_attempts > self.max_transient_retries or not self._has_available_key(
+                    key_issue_tried, model=model
+                ):
+                    _sync_shared_state()
+                    raise err_exc
+                last_transient_exc = err_exc
+                last_rate_limit_exc = None
+                pending_delay = compute_transient_retry_delay(transient_attempts)
+                _sync_shared_state()
+
+        _sync_shared_state()
+        if last_transient_exc is not None:
+            raise last_transient_exc
+        if last_rate_limit_exc is not None and not self._all_keys_in_cooldown(model=model):
+            raise last_rate_limit_exc
+        self._raise_all_keys_exhausted(is_stream=True, model=model)
+
+    async def stream_chat_completion_response(
+        self,
+        request: Request,
+        body: dict,
+        is_gemini: bool,
+        anthropic_model: str | None = None,
+    ) -> Response:
+        is_anthropic = anthropic_model is not None
+        queue: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
+        stream_started_at = time.monotonic()
+        stream_model = normalize_model_name(body)
+        heartbeat_model = body.get("model") if isinstance(body.get("model"), str) else ""
+        stream_id = f"chatcmpl-hb-{secrets.token_hex(8)}"
+        heartbeat_interval = max(0.0, float(self.sse_heartbeat_interval))
+        heartbeat_mode = self.sse_heartbeat_mode
+        pre_wait = max(0.0, float(self.stream_pre_response_wait))
+        if heartbeat_interval > 0:
+            pre_wait = min(pre_wait, heartbeat_interval)
+        heartbeats_sent = 0
+        disconnect_reason: str | None = None
+
+        async def upstream_runner() -> None:
+            retry_state = {
+                "key_issue_tried": set(),
+                "transient_attempts": 0,
+                "tpm_attempts": 0,
+                "rpm_attempts": 0,
+                "attempt": 0,
+                "pending_delay": 0.0,
+                "last_transient_exc": None,
+                "last_rate_limit_exc": None,
+            }
+            has_emitted_data = False
+            state_token = _stream_retry_state.set(retry_state)
+
+            try:
+                while True:
+                    response = None
+                    client = None
+                    owns_client = False
+                    used_api_key: str | None = None
+                    pending_tool_calls: dict[tuple[int, int], dict] = {}
+                    stream_state: dict = {}
+                    event_lines: list[str] = []
+                    anthropic_converter = (
+                        AnthropicStreamConverter(anthropic_model) if is_anthropic else None
+                    )
+
+                    try:
+                        response, client, owns_client, used_api_key = await self.call_streaming_with_retry(
+                            "/chat/completions", body
+                        )
+
+                        async for line in response.aiter_lines():
+                            if line:
+                                if is_gemini:
+                                    line = process_stream_line_for_gemini(
+                                        line, pending_tool_calls, stream_state
+                                    )
+                                elif line.startswith("data:") and line[5:].strip() == "[DONE]":
+                                    stream_state["saw_done"] = True
+
+                                if anthropic_converter is not None:
+                                    if line.startswith("data:"):
+                                        for frame in anthropic_converter.process_openai_line(line):
+                                            has_emitted_data = True
+                                            await queue.put(("chunk", frame))
+                                    continue
+
+                                event_lines.append(line)
+                            elif event_lines:
+                                if any(not item.startswith(":") for item in event_lines):
+                                    has_emitted_data = True
+                                    await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                                else:
+                                    await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
+                                event_lines.clear()
+
+                        if anthropic_converter is not None:
+                            for frame in anthropic_converter.finish():
+                                has_emitted_data = True
+                                await queue.put(("chunk", frame))
+                            stream_state["saw_done"] = True
+                        elif event_lines:
+                            if any(not item.startswith(":") for item in event_lines):
+                                has_emitted_data = True
+                                await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                            else:
+                                await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
+                            event_lines.clear()
+
+                        if is_gemini:
+                            if stream_state.get("normalized_index") or stream_state.get(
+                                "normalized_finish_reason"
+                            ):
+                                logger.info(
+                                    f"[upstream={self.name}] Normalized Gemini stream tool_calls "
+                                    f"(index={bool(stream_state.get('normalized_index'))}, "
+                                    f"finish_reason={bool(stream_state.get('normalized_finish_reason'))})"
+                                )
+                            usage_summary = stream_state.get("usage_summary")
+                            if usage_summary:
+                                logger.info(
+                                    f"[upstream={self.name}] Gemini stream usage "
+                                    f"(prompt={usage_summary['prompt_tokens']}, "
+                                    f"completion={usage_summary['completion_tokens']}, "
+                                    f"reasoning={usage_summary['reasoning_tokens']}, "
+                                    f"total={usage_summary['total_tokens']}, "
+                                    f"inferred={usage_summary['inferred']})"
+                                )
+                            if not stream_state.get("saw_content") and not stream_state.get(
+                                "saw_tool_calls"
+                            ):
+                                logger.warning(
+                                    f"[upstream={self.name}] Gemini stream finished with empty content and no tool_calls "
+                                    f"(finish_reasons={stream_state.get('finish_reasons', [])})"
+                                )
+
+                        logger.info(
+                            f"[upstream={self.name}] Streaming completely finished with key {mask_key(used_api_key)}"
+                        )
+                        await queue.put(("eof", bool(stream_state.get("saw_done"))))
+                        return
+
+                    except asyncio.CancelledError:
+                        elapsed = time.monotonic() - stream_started_at
+                        diag_parts = [
+                            f"upstream={self.name}",
+                            f"elapsed={elapsed:.2f}s",
+                            f"heartbeats={heartbeats_sent}",
+                            f"hb_interval={heartbeat_interval:g}s",
+                            f"hb_mode={heartbeat_mode}",
+                        ]
+                        if disconnect_reason:
+                            diag_parts.insert(0, f"reason={disconnect_reason}")
+                        if used_api_key is not None:
+                            diag_parts.append(f"key={mask_key(used_api_key)}")
+                        logger.info(
+                            f"Client disconnected early, aborted upstream request ({', '.join(diag_parts)})"
+                        )
+                        raise
+
+                    except HTTPException as exc:
+                        await queue.put(("error", exc))
+                        return
+
+                    except httpx.ReadTimeout as exc:
+                        timeout_detail = str(exc) or f"read timeout after {self.upstream_read_timeout:g}s"
+                        key_info = f" with key {mask_key(used_api_key)}" if used_api_key else ""
+                        logger.error(
+                            f"[Stream] [upstream={self.name}] Upstream read timeout "
+                            f"({self.upstream_read_timeout:g}s){key_info}: {timeout_detail}"
+                        )
+                        if event_lines and anthropic_converter is None:
+                            if any(not item.startswith(":") for item in event_lines):
+                                has_emitted_data = True
+                                await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                            else:
+                                await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
+                            event_lines.clear()
+                        if has_emitted_data:
+                            await queue.put(("error", exc))
+                        else:
+                            await queue.put(
+                                (
+                                    "error",
+                                    HTTPException(
+                                        status_code=504,
+                                        detail=f"Upstream streaming request timed out: {timeout_detail}",
+                                    ),
+                                )
+                            )
+                        return
+
+                    except httpx.TransportError as exc:
+                        if used_api_key is not None:
+                            retry_state["key_issue_tried"].add(used_api_key)
+                        next_transient = retry_state["transient_attempts"] + 1
+                        if (
+                            not has_emitted_data
+                            and next_transient <= self.max_transient_retries
+                            and self._has_available_key(
+                                retry_state["key_issue_tried"], model=stream_model
+                            )
+                        ):
+                            retry_state["transient_attempts"] = next_transient
+                            delay = compute_transient_retry_delay(next_transient)
+                            err_detail = str(exc) or type(exc).__name__
+                            retry_state["last_transient_exc"] = HTTPException(
+                                status_code=502,
+                                detail=f"Upstream streaming request failed: {err_detail}",
+                            )
+                            retry_state["last_rate_limit_exc"] = None
+                            retry_state["pending_delay"] = delay
+                            key_info = f" with key {mask_key(used_api_key)}" if used_api_key else ""
+                            logger.warning(
+                                f"[Stream] [upstream={self.name}] Pre-chunk transport error "
+                                f"(key-switch {next_transient}/{self.max_transient_retries}, "
+                                f"{len(retry_state['key_issue_tried'])}/{len(self.api_keys)} keys tried, "
+                                f"wait {delay:.2f}s){key_info}: {exc}"
+                            )
+                            await _close_stream_resources(response, client, owns_client)
+                            response = None
+                            client = None
+                            owns_client = False
+                            continue
+
+                        err_detail = str(exc) or type(exc).__name__
+                        logger.error(f"[upstream={self.name}] Error during streaming: {err_detail}")
+                        if event_lines and anthropic_converter is None:
+                            if any(not item.startswith(":") for item in event_lines):
+                                has_emitted_data = True
+                                await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                            else:
+                                await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
+                            event_lines.clear()
+                        if has_emitted_data:
+                            await queue.put(("error", exc))
+                        else:
+                            await queue.put(
+                                (
+                                    "error",
+                                    HTTPException(
+                                        status_code=502,
+                                        detail=f"Upstream streaming request failed: {err_detail}",
+                                    ),
+                                )
+                            )
+                        return
+
+                    except Exception as exc:
+                        err_detail = str(exc) or type(exc).__name__
+                        logger.error(f"[upstream={self.name}] Error during streaming: {err_detail}")
+                        if event_lines and anthropic_converter is None:
+                            if any(not item.startswith(":") for item in event_lines):
+                                has_emitted_data = True
+                                await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
+                            else:
+                                await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
+                            event_lines.clear()
+                        await queue.put(("error", exc))
+                        return
+
+                    finally:
+                        await _close_stream_resources(response, client, owns_client)
+            finally:
+                _stream_retry_state.reset(state_token)
+
+        upstream_task = asyncio.create_task(upstream_runner())
+        upstream_cancel_requested = False
+        disconnected_by_watch = False
+
+        def cancel_upstream() -> None:
+            nonlocal upstream_cancel_requested
+            if not upstream_cancel_requested and not upstream_task.done():
+                upstream_cancel_requested = True
+                upstream_task.cancel()
+
+        has_disconnect_checker = callable(getattr(request, "is_disconnected", None))
+
+        async def watch_client_disconnect() -> None:
+            nonlocal disconnected_by_watch, disconnect_reason
+            while not upstream_task.done():
+                if await _is_request_disconnected(request):
+                    disconnected_by_watch = True
+                    if disconnect_reason is None:
+                        disconnect_reason = "watch_poll"
+                    cancel_upstream()
+                    return
+                await asyncio.sleep(CLIENT_DISCONNECT_CHECK_INTERVAL)
+
+        disconnect_task = (
+            asyncio.create_task(watch_client_disconnect()) if has_disconnect_checker else None
+        )
+
+        get_task: asyncio.Task[tuple[str, object]] | None = None
+        initial_item: tuple[str, object] | None = None
+        send_initial_keepalive = False
+
+        if pre_wait > 0:
+            get_task = asyncio.create_task(queue.get())
+            deadline = time.monotonic() + pre_wait
+            done: set[asyncio.Task] = set()
+            try:
+                while True:
+                    wait_tasks: set[asyncio.Task] = {get_task}
+                    if disconnect_task is not None and not disconnect_task.done():
+                        wait_tasks.add(disconnect_task)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        done = set()
+                        break
+                    done, _ = await asyncio.wait(
+                        wait_tasks,
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
+                        break
+                    if get_task in done:
+                        break
+                    if disconnect_task is not None and disconnect_task in done:
+                        continue
+                    break
+            except BaseException:
+                if disconnect_reason is None:
+                    disconnect_reason = "pre_wait_cancelled"
+                cancel_upstream()
+                if disconnect_task is not None and not disconnect_task.done():
+                    disconnect_task.cancel()
+                if not get_task.done():
+                    get_task.cancel()
+                with anyio.CancelScope(shield=True):
+                    abort_tasks: list[asyncio.Task] = [upstream_task, get_task]
+                    if disconnect_task is not None:
+                        abort_tasks.append(disconnect_task)
+                    await asyncio.gather(*abort_tasks, return_exceptions=True)
+                raise
+
+            if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
+                cancel_upstream()
+                if not get_task.done():
+                    get_task.cancel()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(
+                        upstream_task, get_task, disconnect_task, return_exceptions=True
+                    )
+                return Response(status_code=499)
+
+            if get_task in done:
+                initial_item = get_task.result()
+                get_task = None
+                if initial_item[0] == "error":
+                    err = initial_item[1]
+                    if disconnect_task is not None and not disconnect_task.done():
+                        disconnect_task.cancel()
+                    with anyio.CancelScope(shield=True):
+                        err_tasks: list[asyncio.Task] = [upstream_task]
+                        if disconnect_task is not None:
+                            err_tasks.append(disconnect_task)
+                        await asyncio.gather(*err_tasks, return_exceptions=True)
+                    if isinstance(err, HTTPException):
+                        raise err
+                    logger.error(f"[upstream={self.name}] Streaming setup error: {err}")
+                    raise HTTPException(status_code=500, detail="Unexpected streaming error.")
+                if (
+                    initial_item[0] == "comment"
+                    and heartbeat_interval > 0
+                    and heartbeat_mode == "empty_delta"
+                ):
+                    send_initial_keepalive = True
+            else:
+                send_initial_keepalive = heartbeat_interval > 0
+        else:
+            send_initial_keepalive = heartbeat_interval > 0
+
+        async def generate():
+            nonlocal get_task, heartbeats_sent, disconnect_reason
+            client_disconnected = False
+            saw_done_sent = False
+            try:
+                if send_initial_keepalive:
+                    if await _is_request_disconnected(request):
+                        client_disconnected = True
+                        if disconnect_reason is None:
+                            disconnect_reason = "initial_heartbeat_check"
+                        cancel_upstream()
+                        return
+                    heartbeats_sent += 1
+                    yield (
+                        build_anthropic_ping_frame()
+                        if is_anthropic
+                        else self._build_sse_heartbeat_frame(heartbeat_model, stream_id)
+                    )
+
+                if initial_item is not None:
+                    kind, payload = initial_item
+                    if kind == "eof":
+                        saw_done_sent = bool(payload)
+                        return
+                    if kind == "error":
+                        if is_anthropic:
+                            err_payload = self._format_anthropic_stream_error_payload(payload)
+                            yield format_anthropic_sse("error", err_payload)
+                        else:
+                            err_payload = self._format_stream_error_payload(payload)
+                            yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                        return
+                    yield payload
+
+                next_heartbeat_at = (
+                    time.monotonic() + heartbeat_interval if heartbeat_interval > 0 else None
+                )
+                while True:
+                    if disconnected_by_watch:
+                        client_disconnected = True
+                        cancel_upstream()
+                        break
+
+                    if get_task is None:
+                        get_task = asyncio.create_task(queue.get())
+
+                    wait_tasks_inner: set[asyncio.Task] = {get_task}
+                    if disconnect_task is not None and not disconnect_task.done():
+                        wait_tasks_inner.add(disconnect_task)
+
+                    timeout = (
+                        max(0.0, next_heartbeat_at - time.monotonic())
+                        if next_heartbeat_at is not None
+                        else None
+                    )
+                    done, _ = await asyncio.wait(
+                        wait_tasks_inner,
+                        timeout=timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+
+                    if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
+                        client_disconnected = True
+                        cancel_upstream()
+                        break
+
+                    if get_task in done:
+                        kind, payload = get_task.result()
+                        get_task = None
+
+                        if kind == "eof":
+                            saw_done_sent = bool(payload)
+                            break
+                        if kind == "error":
+                            if is_anthropic:
+                                err_payload = self._format_anthropic_stream_error_payload(payload)
+                                yield format_anthropic_sse("error", err_payload)
+                            else:
+                                err_payload = self._format_stream_error_payload(payload)
+                                yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                            break
+                        yield payload
+                        if heartbeat_interval > 0 and (
+                            kind != "comment" or heartbeat_mode != "empty_delta"
+                        ):
+                            next_heartbeat_at = time.monotonic() + heartbeat_interval
+                        continue
+
+                    if disconnect_task is not None and disconnect_task in done:
+                        continue
+
+                    if await _is_request_disconnected(request):
+                        client_disconnected = True
+                        if disconnect_reason is None:
+                            disconnect_reason = "heartbeat_check"
+                        cancel_upstream()
+                        break
+                    if heartbeat_interval > 0:
+                        heartbeats_sent += 1
+                        yield (
+                            build_anthropic_ping_frame()
+                            if is_anthropic
+                            else self._build_sse_heartbeat_frame(heartbeat_model, stream_id)
+                        )
+                        next_heartbeat_at = time.monotonic() + heartbeat_interval
+
+            except (GeneratorExit, asyncio.CancelledError):
+                client_disconnected = True
+                if disconnect_reason is None:
+                    disconnect_reason = "stream_cancelled"
+                cancel_upstream()
+                raise
+            finally:
+                if disconnect_task is not None and not disconnect_task.done():
+                    disconnect_task.cancel()
+                if get_task is not None and not get_task.done():
+                    get_task.cancel()
+                if disconnect_reason is None and not upstream_task.done():
+                    disconnect_reason = "stream_closed"
+                cancel_upstream()
+                with anyio.CancelScope(shield=True):
+                    cleanup_tasks: list[asyncio.Task] = [upstream_task]
+                    if get_task is not None:
+                        cleanup_tasks.append(get_task)
+                    if disconnect_task is not None:
+                        cleanup_tasks.append(disconnect_task)
+                    await asyncio.gather(*cleanup_tasks, return_exceptions=True)
+
+                if not is_anthropic and not client_disconnected and not saw_done_sent:
+                    try:
+                        yield "data: [DONE]\n\n"
+                    except (GeneratorExit, asyncio.CancelledError):
+                        client_disconnected = True
+
+        return StreamingResponse(
+            content=generate(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+
+class UpstreamRouter:
+    """Strict `<channel>/<model>` prefix router with NO cross-upstream failover."""
+
+    def __init__(
+        self,
+        upstreams: list[UpstreamRuntime],
+        multi_mode: bool,
+    ):
+        if not upstreams:
+            raise RuntimeError("At least one upstream runtime is required")
+        self.ordered = list(upstreams)
+        self.by_name = {u.name.lower(): u for u in upstreams}
+        self.multi_mode = multi_mode
+
+    @property
+    def channel_names(self) -> list[str]:
+        return [u.name for u in self.ordered]
+
+    def get_by_name(self, name: str) -> UpstreamRuntime | None:
+        return self.by_name.get(name.strip().lower())
+
+    def resolve(self, raw_model: str | None) -> tuple[UpstreamRuntime, str]:
+        cleaned = str(raw_model or "").strip()
+
+        if not self.multi_mode:
+            single = self.ordered[0]
+            if "/" in cleaned:
+                prefix, _, rest = cleaned.partition("/")
+                if prefix.strip().lower() == single.name.lower() and rest.strip():
+                    return single, rest.strip()
+            return single, cleaned
+
+        channels_hint = ", ".join(self.channel_names)
+        if not cleaned or "/" not in cleaned:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Model must use '<channel>/<model>' prefix format. "
+                    f"Available channels: {channels_hint}."
+                ),
+            )
+
+        channel_raw, _, model_raw = cleaned.partition("/")
+        channel_key = channel_raw.strip().lower()
+        stripped_model = model_raw.strip()
+
+        upstream = self.by_name.get(channel_key)
+        if upstream is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unknown upstream channel '{channel_raw.strip()}'. "
+                    f"Available channels: {channels_hint}."
+                ),
+            )
+        if not stripped_model:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Missing model name after channel prefix '{upstream.name}/'. "
+                    f"Expected '<channel>/<model>'."
+                ),
+            )
+
+        return upstream, stripped_model

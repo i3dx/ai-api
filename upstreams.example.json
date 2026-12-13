@@ -1,0 +1,35 @@
+[
+  {
+    "name": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "api_keys": ["sk-openai-key-1", "sk-openai-key-2"],
+    "backend_mode": "generic",
+    "global_throttle_interval": 1.0,
+    "key_throttle_interval": 6.0,
+    "rpm_cooldown_seconds": 60.0,
+    "rpd_cooldown_seconds": 3600.0,
+    "max_rpm_key_retries": 2,
+    "max_tpm_key_retries": 2,
+    "max_transient_retries": 1,
+    "rate_limit_per_model": false,
+    "anthropic_model_map": {
+      "claude-sonnet-4-20250514": "gpt-4.1",
+      "*": "gpt-4o"
+    }
+  },
+  {
+    "name": "gemini",
+    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "api_keys": ["AIza-gemini-key-1", "AIza-gemini-key-2"],
+    "backend_mode": "gemini",
+    "gemini_include_thoughts": true,
+    "global_throttle_interval": 2.0,
+    "key_throttle_interval": 10.0,
+    "rpm_cooldown_seconds": 60.0,
+    "rpd_cooldown_seconds": 3600.0,
+    "rate_limit_per_model": true,
+    "anthropic_model_map": {
+      "*": "gemini-2.5-pro"
+    }
+  }
+]

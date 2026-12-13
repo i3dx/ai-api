@@ -15,6 +15,7 @@
 
 ## 当前特性
 
+- 多上游独立配置与 `<渠道>/<模型>` 前缀路由（每个上游拥有独立的 `base_url`、`api_keys`、限频/冷却/重试/超时与兼容模式，状态完全隔离且**严格禁止跨上游故障转移**；下游共用同一个 API 入口与 `ALLOWED_TOKENS`）
 - 多 API Key 轮询（服务启动从环境变量首次读取 `API_KEYS` 后随机打乱一次顺序，避免容器多次重启总是优先消耗前部 Key；默认按 Key 统一轮询，可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立轮询）
 - 全局限频控制，避免请求过于密集
 - 单 Key 限频与冷却控制，默认按整个 Key（账号）合并统计以防止多模型并发打爆同一账号配额；也可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立统计（适配按模型分摊配额的供应商）
@@ -56,6 +57,16 @@
 - 若上游在 `STREAM_PRE_RESPONSE_WAIT`（默认 `2s`）内完成首包或快速失败，代理仍返回真实 HTTP 状态码与 `Retry-After`；若超过该窗口上游仍在思考或重试等待，则立即发送 `200 OK`，并在开启心跳（`SSE_HEARTBEAT_INTERVAL > 0`，默认 `0` 即禁用）时每 `SSE_HEARTBEAT_INTERVAL` 秒按 `SSE_HEARTBEAT_MODE` 发送保活心跳（默认 `comment` 发送 `: keep-alive\n\n`，可选 `empty_delta` 发送空 `delta: {}` 的标准 OpenAI `data:` 分片），防止 Nginx / 客户端空闲断连
 - 在 `200 OK` 发出后、首个业务 `data:` 分片发出前，仍会在网关内部透明换 Key / 重试瞬时故障；若所有重试均失败，则在流内下发标准 OpenAI 错误事件与 `data: [DONE]`
 - 全程并发监听下游连接状态（包括等待首包期间与流式传输期间），一旦检测到客户端主动断开，立即取消上游请求 Task 并关闭连接，避免上游长考或配额浪费（非流式请求在等待期间也会联动取消）
+
+## 多上游前缀路由
+
+在 `.env` 中设置 `UPSTREAMS_FILE="upstreams.json"`（可复制 [`upstreams.example.json`](upstreams.example.json) 修改）或直接传入 `UPSTREAMS` JSON 数组，即可启用多上游模式；未配置时自动兼容原有的单上游 `BASE_URL` + `API_KEYS` 模式。
+
+- **独立配置与状态隔离**：每个上游单独配置 `name`、`base_url`、`api_keys`，其余所有限频、冷却、重试、超时、心跳、`backend_mode`、`gemini_include_thoughts`、`anthropic_model_map` 均可按上游单独覆盖（省略则继承 `.env` 全局默认值）；各上游的 Key 轮询游标、节流锁与冷却表完全独立。
+- **`<渠道>/<模型>` 前缀路由**：多上游模式下，下游请求统一发往同一个代理地址，并在 `model` 字段中指定前缀（例如 `openai/gpt-4o`、`gemini/gemini-2.5-pro`）。代理剥离前缀后将真实模型名转发给对应上游；缺失前缀或渠道名不存在时直接返回 `400` 错误。
+- **禁止跨上游故障转移**：请求一旦命中某个渠道，只在该渠道自身的 `api_keys` 内轮询与重试；若该渠道全部 Key 受限或上游报错，直接将错误返回给下游，**绝不会回退到其他上游**。
+- **模型列表聚合**：`GET /v1/models` 会汇总所有上游的模型并自动加上 `<渠道>/` 前缀（也支持 `GET /v1/models?upstream=<渠道名>` 单独查询）。
+- **Claude Code 多上游用法**：将 `ANTHROPIC_MODEL` 设为 `<渠道>/<模型>`（如 `gemini/gemini-2.5-pro` 或配合该上游的 `anthropic_model_map` 使用 `openai/claude-sonnet-4-20250514`），即可在同一套 `ANTHROPIC_BASE_URL` 下随时切换不同上游。
 
 ## 兼容后端
 
@@ -102,7 +113,7 @@ ALLOWED_TOKENS=["client-token-1","client-token-2"]
 BASE_URL="https://api.openai.com/v1"
 BACKEND_MODE="generic"
 GEMINI_INCLUDE_THOUGHTS=false
-ANTHROPIC_MODEL_MAP={}
+ANTHROPIC_MODEL_MAP='{}'
 GLOBAL_THROTTLE_INTERVAL=1.0
 KEY_THROTTLE_INTERVAL=6.0
 RPM_COOLDOWN_SECONDS=60.0
@@ -124,7 +135,7 @@ STREAM_PRE_RESPONSE_WAIT=2.0
 - `BASE_URL`：上游兼容接口地址，必填，服务会自动去除末尾 `/`（如 OpenAI 为 `https://api.openai.com/v1`，Gemini OpenAI 兼容端点为 `https://generativelanguage.googleapis.com/v1beta/openai`）
 - `BACKEND_MODE`：后端模式，可选，支持 `generic` 或 `gemini`，默认不设置（未设置或留空时按 `model` 是否以 `gemini` 开头自动识别）
 - `GEMINI_INCLUDE_THOUGHTS`：是否在 Gemini 模式下将 `reasoning_effort` 自动转换为带 `include_thoughts=true` 的 `thinking_config`，布尔值，默认 `False`
-- `ANTHROPIC_MODEL_MAP`：可选，Anthropic 接口请求模型名到上游模型名的 JSON 映射（默认 `{}`，支持精确匹配与 `"*"` 兜底，例如 `{"claude-sonnet-4-20250514":"gpt-4.1","*":"gpt-4o"}`）
+- `ANTHROPIC_MODEL_MAP`：可选，Anthropic 接口请求模型名到上游模型名的 JSON 映射（默认 `{}`，支持精确匹配与 `"*"` 兜底）。在 Linux Shell、`docker run -e` 或可能被 `source` 的 `.env` 中配置时，**最外层务必用单引号包裹**，避免 Shell 吃掉双引号并展开 `*` 通配符，例如：`ANTHROPIC_MODEL_MAP='{"claude-sonnet-4-20250514":"gpt-4.1","*":"gpt-4o"}'`
 - `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒，默认 `1.0`
 - `KEY_THROTTLE_INTERVAL`：单 Key 两次使用之间的最小间隔（默认 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并计算；设为 `true` 时按 `(Key, Model)` 独立计算），单位秒，默认 `6.0`
 - `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `60.0`
@@ -340,6 +351,8 @@ Content-Type: application/json
 ## 项目结构
 
 - `main.py`：主应用入口、FastAPI 生命周期与连接池、路由、鉴权、节流调度与重试逻辑
+- `app/upstream.py`：单上游独立运行态 `UpstreamRuntime` 与严格 `<渠道>/<模型>` 前缀路由器 `UpstreamRouter`
+- `upstreams.example.json`：多上游配置示例文件
 - `app/anthropic.py`：Anthropic Messages API 协议转换（请求/响应转换、SSE 状态机、错误规范化与 Token 估算）
 - `app/gemini.py`：Gemini 后端兼容逻辑（思考配置转换、`thought_signature` 缓存恢复、SSE 与用量补全）
 - `app/config.py`：环境变量与配置校验加载
