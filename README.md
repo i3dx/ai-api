@@ -166,10 +166,11 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 
 ### 4. 快速验证
 
-服务启动后，可以先调用健康检查：
+服务启动后，可以先调用健康检查（需携带有效 Bearer Token）：
 
 ```bash
-curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/health \
+  -H "Authorization: Bearer client-token-1"
 ```
 
 再测试一次聊天补全：
@@ -252,10 +253,11 @@ docker run -d \
 
 ### 健康检查
 
-无需鉴权：
+需要 Bearer Token 鉴权：
 
 ```http
 GET /health
+Authorization: Bearer client-token-1
 ```
 
 ### 获取模型列表

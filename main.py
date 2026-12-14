@@ -93,7 +93,12 @@ async def lifespan(app: FastAPI):
 
 
 # ===== FastAPI 应用初始化 =====
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 # ===== 跨域配置 =====
 app.add_middleware(
@@ -380,9 +385,9 @@ async def embedding(request: Request, _: str = Depends(verify_authorization)):
     )
 
 
-# ===== 健康检查（无需鉴权） =====
+# ===== 健康检查 =====
 @app.get("/health")
-async def health_check():
+async def health_check(_: str = Depends(verify_authorization)):
     logger.debug("Health check endpoint called")
     return {"status": "healthy", "upstreams": router.channel_names}
 
