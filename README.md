@@ -1,6 +1,10 @@
 # AI-API
 
+[![License: PolyForm-Noncommercial-1.0.0](https://img.shields.io/badge/License-PolyForm--Noncommercial--1.0.0-blue.svg)](LICENSE)
+
 一个基于 FastAPI 的 OpenAI / Anthropic 双协议兼容代理服务。
+
+> **许可说明**：本项目采用国际标准 **PolyForm Noncommercial License 1.0.0**（`PolyForm-Noncommercial-1.0.0`）发布。源码与预构建镜像向个人学习、研究与非商业自托管使用免费开放；**未经作者书面授权，禁止任何商业用途与直接或间接盈利行为**。详情请见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
 这个项目最早来源于一个轻量级代理实现，当前版本已经围绕实际使用场景做了较多调整，重点解决了多 Key 轮询时的限频、重试与兼容性问题，适合作为自托管的统一 API 入口。
 
@@ -364,6 +368,8 @@ Content-Type: application/json
 - `.dockerignore`：Docker 构建忽略规则，排除本地测试、缓存、环境配置等无关文件
 - `.github/workflows/docker-publish.yml`：GitHub Actions 多架构 Docker 镜像自动构建与推送工作流
 - `requirements.txt`：Python 依赖
+- `LICENSE`：国际标准非商业软件许可协议（`PolyForm-Noncommercial-1.0.0` 原文）
+- `NOTICE`：强制版权声明（`Required Notice`）、商业授权联系入口与上游 MIT 许可保留说明
 
 ## 使用建议
 
@@ -374,4 +380,15 @@ Content-Type: application/json
 
 ## 致谢
 
-项目起点来自一个开源代理实现，但当前版本已经针对多 Key 调度、限频控制、异常恢复和 Gemini 兼容性做了较多重构与补充。
+项目起点来自 `yinpeng` 于 2024 年发布的早期轻量级代理实现（MIT License），后经过约一年的持续重构、Bug 修复与核心功能扩展（多上游路由、双协议转换、多 Key 限流与重试机制、Gemini 工具调用与思考链兼容等），逐步演进为当前版本。同时感谢开发与迭代过程中提供思路与辅助的众多 AI 工具及社区开发者。
+
+## 许可证与版权声明
+
+Copyright © 2025-2026 [i3dx](https://github.com/i3dx/ai-api)
+
+本项目基于国际标准的 **PolyForm Noncommercial License 1.0.0**（SPDX 标识：`PolyForm-Noncommercial-1.0.0`）发布，完整协议条款请参阅 [LICENSE](LICENSE)，强制声明及上游组件 MIT 许可保留说明请参阅 [NOTICE](NOTICE)。
+
+- **免费开放（非商业用途）**：允许任何个人、学术/教育/公益研究机构免费下载、学习、研究、修改、Fork 及进行**个人非商业自托管使用**。
+- **禁止未经授权商用**：未经作者书面商业授权，禁止将本项目（含源码、衍生版与预构建 Docker 镜像）用于任何商业用途或盈利活动（包括但不限于收费 API 中转、SaaS 托管、按量计费、账号/额度转售、集成到商业/付费产品中分发，或企业生产商业运营）。
+- **分发与署名要求**：任何再分发或衍生版本都必须完整保留 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 中的 `Required Notice` 版权声明。
+- **商业授权联系**：如需商业使用或企业级授权，请通过 [GitHub Issues](https://github.com/i3dx/ai-api/issues) 联系作者。
