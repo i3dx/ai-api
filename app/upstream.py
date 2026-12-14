@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from itertools import cycle
@@ -37,12 +38,26 @@ logger = logging.getLogger(__name__)
 DEFAULT_MODEL_SCOPE = "__default__"
 MAX_MODEL_SCOPES = 1024
 CLIENT_DISCONNECT_CHECK_INTERVAL = 0.5
-TRANSIENT_RETRY_BASE_DELAY = 2.0
-TRANSIENT_RETRY_MAX_DELAY = 15.0
 LONG_COOLDOWN_KINDS = {"rpd", "tpd"}
-MAX_SHORT_COOLDOWN_BACKOFF_EXP = 4  # 短冷却连续 429 最多翻倍至 2^4 = 16x (且不超过 rpd_cooldown_seconds)
+SERVER_ERROR_COOLDOWN_KIND = "5xx"
+MAX_SHORT_COOLDOWN_BACKOFF_EXP = 4  # 连续冷却最多翻倍至 2^4 = 16x
+DEFAULT_MAX_COOLDOWN_CAP_SECONDS = 1800.0
+AVAILABILITY_ERROR_STATUSES = {502, 503, 504}
+SCOPE_5XX_BREAKER_THRESHOLD = 2
 
-_stream_retry_state: ContextVar[dict | None] = ContextVar("_stream_retry_state", default=None)
+
+@dataclass
+class _RetrySession:
+    tried_keys: set[str] = field(default_factory=set)
+    attempts: int = 0
+    rate_limit_switches: int = 0
+    transient_switches: int = 0
+    total_switches: int = 0
+    last_error: HTTPException | None = None
+    last_error_kind: str | None = None  # "rate_limit" | "server_error"
+
+
+_stream_retry_state: ContextVar[_RetrySession | None] = ContextVar("_stream_retry_state", default=None)
 
 _TPD_WORD_RE = re.compile(r"(?<![a-z0-9])tpd(?![a-z0-9])")
 _TPM_WORD_RE = re.compile(r"(?<![a-z0-9])tpm(?![a-z0-9])")
@@ -80,10 +95,8 @@ def is_server_error_status(status_code: int) -> bool:
     return 500 <= status_code < 600
 
 
-def compute_transient_retry_delay(retry_num: int) -> float:
-    exponent = max(0, retry_num - 1)
-    base = min(TRANSIENT_RETRY_MAX_DELAY, TRANSIENT_RETRY_BASE_DELAY * (2 ** exponent))
-    return round(base * random.uniform(0.8, 1.2), 2)
+def is_availability_error_status(status_code: int) -> bool:
+    return status_code in AVAILABILITY_ERROR_STATUSES or (520 <= status_code < 600)
 
 
 def default_openai_error_type(status_code: int) -> str:
@@ -367,6 +380,7 @@ class UpstreamRuntime:
         self.key_throttle_interval = float(cfg.key_throttle_interval or 0.0)
         self.rpm_cooldown_seconds = float(cfg.rpm_cooldown_seconds or 0.0)
         self.rpd_cooldown_seconds = float(cfg.rpd_cooldown_seconds or 0.0)
+        self.server_error_cooldown_seconds = float(cfg.server_error_cooldown_seconds or 0.0)
         self.max_rpm_key_retries = int(cfg.max_rpm_key_retries or 0)
         self.max_tpm_key_retries = int(cfg.max_tpm_key_retries or 0)
         self.max_transient_retries = int(cfg.max_transient_retries or 0)
@@ -388,6 +402,9 @@ class UpstreamRuntime:
         self.key_rpm_cooldown_until: dict[tuple[str, str], float] = {}
         self.key_cooldown_kinds: dict[tuple[str, str], str] = {}
         self.key_consecutive_429: dict[tuple[str, str], int] = {}
+        self.scope_5xx_cooldown_until: dict[str, tuple[float, int]] = {}
+        self.scope_5xx_streak: dict[str, int] = {}
+        self.scope_5xx_breaker_streak: dict[str, int] = {}
 
     def build_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -457,6 +474,92 @@ class UpstreamRuntime:
         norm_model = self._normalize_scope_model(model)
         self.key_consecutive_429.pop((api_key, norm_model), None)
 
+    def _reset_scope_5xx_state(self, model: str = DEFAULT_MODEL_SCOPE, *, reset_breaker: bool = True) -> None:
+        norm_model = self._normalize_scope_model(model)
+        self.scope_5xx_streak.pop(norm_model, None)
+        self.scope_5xx_cooldown_until.pop(norm_model, None)
+        if reset_breaker:
+            self.scope_5xx_breaker_streak.pop(norm_model, None)
+
+    def _record_success(self, api_key: str, model: str = DEFAULT_MODEL_SCOPE) -> None:
+        self._reset_key_429_streak(api_key, model=model)
+        self._reset_scope_5xx_state(model=model, reset_breaker=True)
+
+    def _max_short_cooldown_cap(self, base_cooldown: float) -> float:
+        if self.rpd_cooldown_seconds > 0:
+            return max(base_cooldown, self.rpd_cooldown_seconds)
+        return max(base_cooldown, DEFAULT_MAX_COOLDOWN_CAP_SECONDS)
+
+    def _evict_scope_5xx_entries(self, now: float) -> None:
+        if len(self.scope_5xx_cooldown_until) <= MAX_MODEL_SCOPES:
+            return
+        expired = [m for m, (exp, _) in self.scope_5xx_cooldown_until.items() if exp <= now]
+        for m in expired:
+            self.scope_5xx_cooldown_until.pop(m, None)
+            self.scope_5xx_streak.pop(m, None)
+        while len(self.scope_5xx_cooldown_until) > MAX_MODEL_SCOPES:
+            oldest = min(
+                self.scope_5xx_cooldown_until,
+                key=lambda m: self.scope_5xx_cooldown_until[m][0],
+            )
+            self.scope_5xx_cooldown_until.pop(oldest, None)
+            self.scope_5xx_streak.pop(oldest, None)
+            self.scope_5xx_breaker_streak.pop(oldest, None)
+
+    def _active_scope_5xx_cooldown(self, model: str = DEFAULT_MODEL_SCOPE) -> tuple[float, int] | None:
+        norm_model = self._normalize_scope_model(model)
+        entry = self.scope_5xx_cooldown_until.get(norm_model)
+        if entry is None:
+            return None
+        expire, status_code = entry
+        now = time.monotonic()
+        if now >= expire:
+            # Half-open: allow next probe while retaining breaker_streak until a 200/429 arrives
+            self.scope_5xx_cooldown_until.pop(norm_model, None)
+            self.scope_5xx_streak.pop(norm_model, None)
+            return None
+        return expire - now, status_code
+
+    def _record_scope_5xx_failure(
+        self,
+        model: str = DEFAULT_MODEL_SCOPE,
+        status_code: int = 503,
+        retry_after_seconds: float | None = None,
+    ) -> float:
+        norm_model = self._normalize_scope_model(model)
+        scope_label = self._format_scope_log(model, norm_model)
+        streak = self.scope_5xx_streak.get(norm_model, 0) + 1
+        self.scope_5xx_streak[norm_model] = streak
+        breaker_streak = self.scope_5xx_breaker_streak.get(norm_model, 0)
+
+        # Trip immediately on half-open probe failure (breaker_streak > 0),
+        # or after SCOPE_5XX_BREAKER_THRESHOLD consecutive availability errors.
+        should_trip = breaker_streak > 0 or streak >= SCOPE_5XX_BREAKER_THRESHOLD
+        if not should_trip:
+            return 0.0
+
+        next_breaker_streak = breaker_streak + 1
+        base = self.server_error_cooldown_seconds
+        if base > 0:
+            multiplier = 2 ** min(next_breaker_streak - 1, MAX_SHORT_COOLDOWN_BACKOFF_EXP)
+            cooldown = min(base * multiplier, self._max_short_cooldown_cap(base))
+        else:
+            cooldown = 0.0
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            cooldown = max(cooldown, retry_after_seconds)
+        if cooldown <= 0:
+            return 0.0
+
+        now = time.monotonic()
+        self.scope_5xx_breaker_streak[norm_model] = next_breaker_streak
+        self.scope_5xx_cooldown_until[norm_model] = (now + cooldown, status_code)
+        self._evict_scope_5xx_entries(now)
+        logger.warning(
+            f"Scope 5xx circuit breaker opened ({scope_label}, status={status_code}, "
+            f"cooldown={cooldown:.1f}s, breaker_streak={next_breaker_streak})"
+        )
+        return cooldown
+
     def mark_key_cooldown(
         self,
         api_key: str,
@@ -467,20 +570,23 @@ class UpstreamRuntime:
         norm_model = self._normalize_scope_model(model)
         scope = (api_key, norm_model)
         scope_label = self._format_scope_log(model, norm_model)
-        default_cooldown = (
-            self.rpd_cooldown_seconds if kind in LONG_COOLDOWN_KINDS else self.rpm_cooldown_seconds
-        )
+        if kind in LONG_COOLDOWN_KINDS:
+            default_cooldown = self.rpd_cooldown_seconds
+        elif kind == SERVER_ERROR_COOLDOWN_KIND:
+            default_cooldown = self.server_error_cooldown_seconds
+        else:
+            default_cooldown = self.rpm_cooldown_seconds
+
         streak = self.key_consecutive_429.get(scope, 0) + 1
 
-        if retry_after_seconds is not None and retry_after_seconds > 0:
-            cooldown = retry_after_seconds
-        elif kind not in LONG_COOLDOWN_KINDS and default_cooldown > 0:
+        if kind not in LONG_COOLDOWN_KINDS and default_cooldown > 0:
             multiplier = 2 ** min(streak - 1, MAX_SHORT_COOLDOWN_BACKOFF_EXP)
-            cooldown = default_cooldown * multiplier
-            if self.rpd_cooldown_seconds > 0:
-                cooldown = min(cooldown, max(default_cooldown, self.rpd_cooldown_seconds))
+            cooldown = min(default_cooldown * multiplier, self._max_short_cooldown_cap(default_cooldown))
         else:
             cooldown = default_cooldown
+
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            cooldown = max(cooldown, retry_after_seconds)
 
         if cooldown <= 0:
             self.key_rpm_cooldown_until.pop(scope, None)
@@ -552,6 +658,42 @@ class UpstreamRuntime:
         return all(
             (expire := self.key_rpm_cooldown_until.get((key, norm_model))) is not None
             and now < expire
+            for key in self.api_keys
+        )
+
+    def _all_keys_in_long_cooldown(self, model: str = DEFAULT_MODEL_SCOPE) -> bool:
+        if not self.api_keys:
+            return False
+        norm_model = self._normalize_scope_model(model)
+        now = time.monotonic()
+        return all(
+            (expire := self.key_rpm_cooldown_until.get((key, norm_model))) is not None
+            and now < expire
+            and self.key_cooldown_kinds.get((key, norm_model)) in LONG_COOLDOWN_KINDS
+            for key in self.api_keys
+        )
+
+    def _all_keys_in_5xx_cooldown(self, model: str = DEFAULT_MODEL_SCOPE) -> bool:
+        if not self.api_keys:
+            return False
+        norm_model = self._normalize_scope_model(model)
+        now = time.monotonic()
+        return all(
+            (expire := self.key_rpm_cooldown_until.get((key, norm_model))) is not None
+            and now < expire
+            and self.key_cooldown_kinds.get((key, norm_model)) == SERVER_ERROR_COOLDOWN_KIND
+            for key in self.api_keys
+        )
+
+    def _all_keys_in_rate_limit_cooldown(self, model: str = DEFAULT_MODEL_SCOPE) -> bool:
+        if not self.api_keys:
+            return False
+        norm_model = self._normalize_scope_model(model)
+        now = time.monotonic()
+        return all(
+            (expire := self.key_rpm_cooldown_until.get((key, norm_model))) is not None
+            and now < expire
+            and self.key_cooldown_kinds.get((key, norm_model)) != SERVER_ERROR_COOLDOWN_KIND
             for key in self.api_keys
         )
 
@@ -642,54 +784,107 @@ class UpstreamRuntime:
                     return candidate
         return None
 
-    def _build_rate_limit_http_exception(
-        self,
-        response_text: str,
-        headers,
-        model: str = DEFAULT_MODEL_SCOPE,
-        api_key: str | None = None,
-    ) -> HTTPException:
-        retry_after_header = headers.get("retry-after") if headers else None
-        fallback_retry_after = str(retry_after_header) if retry_after_header else None
-        if not fallback_retry_after and api_key is not None:
-            norm_model = self._normalize_scope_model(model)
-            expire = self.key_rpm_cooldown_until.get((api_key, norm_model))
-            if expire is not None:
-                rem = expire - time.monotonic()
-                if rem > 0:
-                    fallback_retry_after = str(math.ceil(rem))
-        return HTTPException(
-            status_code=429,
-            detail=response_text
-            or (
-                f"Rate limit exceeded. Please retry after {fallback_retry_after}s."
-                if fallback_retry_after
-                else "Rate limit exceeded."
-            ),
-            headers={"Retry-After": fallback_retry_after} if fallback_retry_after else None,
-        )
+    @staticmethod
+    def _build_error_headers(
+        retry_after_seconds: float | None = None,
+        *,
+        raw_retry_after: str | None = None,
+        attempts: int | None = None,
+        should_retry: bool | None = None,
+        from_cooldown: bool = False,
+    ) -> dict[str, str] | None:
+        headers: dict[str, str] = {}
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            headers["Retry-After"] = str(math.ceil(retry_after_seconds))
+        elif raw_retry_after:
+            headers["Retry-After"] = str(raw_retry_after)
+        if attempts is not None:
+            headers["X-Proxy-Attempts"] = str(attempts)
+        if should_retry is False:
+            headers["X-Should-Retry"] = "false"
+        if from_cooldown:
+            headers["X-Proxy-Cooldown"] = "true"
+        return headers or None
 
     def _raise_all_keys_exhausted(
         self,
         is_stream: bool,
         model: str = DEFAULT_MODEL_SCOPE,
+        *,
+        attempts: int = 0,
+        from_cooldown: bool = False,
     ) -> NoReturn:
         norm_model = self._normalize_scope_model(model)
         min_remaining = self._min_remaining_cooldown_seconds(model=norm_model)
-        headers = {"Retry-After": str(math.ceil(min_remaining))} if min_remaining > 0 else None
         suffix = " for streaming" if is_stream else ""
         model_info = f" for model '{norm_model}'" if norm_model != DEFAULT_MODEL_SCOPE else ""
+        if self._all_keys_in_5xx_cooldown(model=norm_model):
+            logger.error(
+                f"[upstream={self.name}] All {len(self.api_keys)} API keys in 5xx cooldown{suffix}{model_info}."
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"All {len(self.api_keys)} API keys in upstream '{self.name}' are temporarily unavailable"
+                    f"{model_info}. Please try again later."
+                ),
+                headers=self._build_error_headers(
+                    min_remaining,
+                    attempts=attempts,
+                    from_cooldown=from_cooldown,
+                ),
+            )
+
         logger.error(
             f"[upstream={self.name}] All {len(self.api_keys)} API keys exhausted{suffix}{model_info}."
         )
+        should_retry = False if self._all_keys_in_long_cooldown(model=norm_model) else None
         raise HTTPException(
             status_code=429,
             detail=(
                 f"All {len(self.api_keys)} API keys in upstream '{self.name}' are rate limited"
                 f"{model_info}. Please try again later."
             ),
-            headers=headers,
+            headers=self._build_error_headers(
+                min_remaining,
+                attempts=attempts,
+                should_retry=should_retry,
+                from_cooldown=from_cooldown,
+            ),
         )
+
+    def _check_pre_request_cooldown(self, is_stream: bool, model: str = DEFAULT_MODEL_SCOPE) -> None:
+        active_breaker = self._active_scope_5xx_cooldown(model=model)
+        if active_breaker is not None:
+            remaining, status_code = active_breaker
+            norm_model = self._normalize_scope_model(model)
+            scope_label = self._format_scope_log(model, norm_model)
+            logger.warning(
+                f"{'[Stream] ' if is_stream else ''}Fast-failing due to active 5xx circuit breaker "
+                f"({scope_label}, status={status_code}, remaining={remaining:.1f}s)"
+            )
+            raise HTTPException(
+                status_code=status_code,
+                detail=(
+                    f"Upstream '{self.name}' is temporarily unavailable (HTTP {status_code} cooldown). "
+                    f"Please retry after {math.ceil(remaining)}s."
+                ),
+                headers=self._build_error_headers(
+                    remaining,
+                    attempts=0,
+                    from_cooldown=True,
+                ),
+            )
+        if self._all_keys_in_cooldown(model=model):
+            self._raise_all_keys_exhausted(
+                is_stream=is_stream,
+                model=model,
+                attempts=0,
+                from_cooldown=True,
+            )
+
+    def _max_total_switches(self) -> int:
+        return max(self.max_rpm_key_retries, self.max_tpm_key_retries, self.max_transient_retries)
 
     def _handle_upstream_error_response(
         self,
@@ -697,169 +892,261 @@ class UpstreamRuntime:
         response_text: str,
         headers,
         api_key: str,
-        key_issue_tried: set[str],
-        transient_attempts: int,
-        tpm_attempts: int,
-        rpm_attempts: int,
+        session: _RetrySession,
         is_stream: bool,
         model: str = DEFAULT_MODEL_SCOPE,
-    ) -> tuple[int, int, int, float]:
+    ) -> None:
         prefix = "[Stream] " if is_stream else ""
         norm_model = self._normalize_scope_model(model)
         scope_label = self._format_scope_log(model, norm_model)
+        max_total = self._max_total_switches()
 
         if status_code == 429:
             kind = classify_429(response_text)
             retry_after_header = headers.get("retry-after") if headers else None
+            parsed_retry_after = parse_retry_after_seconds(headers)
             snippet = sanitize_log_snippet(response_text)
 
-            if kind == "request_too_large":
+            if kind in {"request_too_large", "quota_exhausted"}:
+                label = (
+                    "Single request exceeds token/size limit"
+                    if kind == "request_too_large"
+                    else "Quota/billing exhausted"
+                )
+                default_msg = (
+                    "Request exceeds token limit."
+                    if kind == "request_too_large"
+                    else "Quota/billing exhausted."
+                )
                 logger.warning(
-                    f"{prefix}Single request exceeds token/size limit with key {mask_key(api_key)} "
-                    f"({scope_label}); stopping key rotation: {snippet}"
+                    f"{prefix}{label} with key {mask_key(api_key)} ({scope_label}); "
+                    f"stopping key rotation: {snippet}"
                 )
                 raise HTTPException(
                     status_code=429,
-                    detail=response_text or "Request exceeds token limit.",
-                    headers={"Retry-After": str(retry_after_header)} if retry_after_header else None,
-                )
-
-            if kind == "quota_exhausted":
-                retry_after_log = f" Retry-After: {retry_after_header}s." if retry_after_header else ""
-                logger.warning(
-                    f"{prefix}Quota/billing exhausted with key {mask_key(api_key)} ({scope_label})."
-                    f"{retry_after_log} Stopping key rotation: {snippet}"
-                )
-                raise HTTPException(
-                    status_code=429,
-                    detail=response_text or "Quota/billing exhausted.",
-                    headers={"Retry-After": str(retry_after_header)} if retry_after_header else None,
-                )
-
-            if kind in {"tpm", "tpd"}:
-                applied_cooldown = self.mark_key_cooldown(
-                    api_key,
-                    kind=kind,
-                    retry_after_seconds=parse_retry_after_seconds(headers),
-                    model=model,
-                )
-                key_issue_tried.add(api_key)
-                next_tpm = tpm_attempts + 1
-                if next_tpm <= self.max_tpm_key_retries and self._has_available_key(
-                    key_issue_tried, model=model
-                ):
-                    logger.warning(
-                        f"{prefix}{kind.upper()} limit reached with key {mask_key(api_key)} "
-                        f"({scope_label}, key-switch {next_tpm}/{self.max_tpm_key_retries}, "
-                        f"{len(key_issue_tried)}/{len(self.api_keys)} keys tried); rotating to next key: {snippet}"
-                    )
-                    return transient_attempts, next_tpm, rpm_attempts, 0.0
-
-                logger.warning(
-                    f"{prefix}{kind.upper()} limit persisted with key {mask_key(api_key)} "
-                    f"({scope_label}, {len(key_issue_tried)}/{len(self.api_keys)} keys tried, "
-                    f"max TPM switches={self.max_tpm_key_retries}); stopping key rotation: {snippet}"
-                )
-                fallback_retry_after = (
-                    str(retry_after_header)
-                    if retry_after_header
-                    else (str(math.ceil(applied_cooldown)) if applied_cooldown > 0 else None)
-                )
-                raise HTTPException(
-                    status_code=429,
-                    detail=response_text
-                    or (
-                        f"Token quota exceeded. Please retry after {fallback_retry_after}s."
-                        if fallback_retry_after
-                        else "Token quota exceeded."
+                    detail=response_text or default_msg,
+                    headers=self._build_error_headers(
+                        raw_retry_after=str(retry_after_header) if retry_after_header else None,
+                        attempts=session.attempts,
+                        should_retry=False,
                     ),
-                    headers={"Retry-After": fallback_retry_after} if fallback_retry_after else None,
                 )
 
-            if kind in {"rpm", "rpd"}:
-                applied_cooldown = self.mark_key_cooldown(
-                    api_key,
-                    kind=kind,
-                    retry_after_seconds=parse_retry_after_seconds(headers),
-                    model=model,
-                )
-                key_issue_tried.add(api_key)
-                next_rpm = rpm_attempts + 1
-                if next_rpm <= self.max_rpm_key_retries and self._has_available_key(
-                    key_issue_tried, model=model
-                ):
-                    logger.warning(
-                        f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
-                        f"({scope_label}, key-switch {next_rpm}/{self.max_rpm_key_retries}, "
-                        f"{len(key_issue_tried)}/{len(self.api_keys)} keys tried); rotating to next key: {snippet}"
-                    )
-                    return transient_attempts, tpm_attempts, next_rpm, 0.0
+            # Reachable upstream: clear any prior 5xx availability streak
+            self._reset_scope_5xx_state(model=model, reset_breaker=True)
 
-                if self._all_keys_in_cooldown(model=model):
-                    logger.warning(
-                        f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
-                        f"({scope_label}, {len(key_issue_tried)}/{len(self.api_keys)} keys tried): {snippet}"
-                    )
-                    self._raise_all_keys_exhausted(is_stream=is_stream, model=model)
+            applied_cooldown = self.mark_key_cooldown(
+                api_key,
+                kind=kind,
+                retry_after_seconds=parsed_retry_after,
+                model=model,
+            )
+            session.tried_keys.add(api_key)
+            session.last_error_kind = "rate_limit"
 
+            cap = self.max_tpm_key_retries if kind in {"tpm", "tpd"} else self.max_rpm_key_retries
+            can_switch = (
+                session.rate_limit_switches < cap
+                and session.total_switches < max_total
+                and self._has_available_key(session.tried_keys, model=model)
+            )
+
+            all_in_cd = self._all_keys_in_cooldown(model=model)
+            effective_retry_after = (
+                self._min_remaining_cooldown_seconds(model=model)
+                if all_in_cd
+                else max(parsed_retry_after or 0.0, applied_cooldown)
+            )
+            default_detail = (
+                "Token quota exceeded."
+                if kind in {"tpm", "tpd"}
+                else "Rate limit exceeded."
+            )
+            if effective_retry_after > 0 and not response_text:
+                default_detail = f"{default_detail[:-1]} Please retry after {math.ceil(effective_retry_after)}s."
+
+            session.last_error = HTTPException(
+                status_code=429,
+                detail=response_text or default_detail,
+                headers=self._build_error_headers(
+                    effective_retry_after if effective_retry_after > 0 else None,
+                    raw_retry_after=str(retry_after_header) if retry_after_header else None,
+                    attempts=session.attempts,
+                    should_retry=False if self._all_keys_in_long_cooldown(model=model) else None,
+                ),
+            )
+
+            if can_switch:
+                session.rate_limit_switches += 1
+                session.total_switches += 1
                 logger.warning(
-                    f"{prefix}{kind.upper()} rate limit persisted with key {mask_key(api_key)} "
-                    f"({scope_label}, {len(key_issue_tried)}/{len(self.api_keys)} keys tried, "
-                    f"max RPM switches={self.max_rpm_key_retries}); stopping key rotation: {snippet}"
+                    f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
+                    f"({scope_label}, key-switch {session.rate_limit_switches}/{cap}, "
+                    f"{len(session.tried_keys)}/{len(self.api_keys)} keys tried); rotating to next key: {snippet}"
                 )
-                fallback_retry_after = (
-                    str(retry_after_header)
-                    if retry_after_header
-                    else (str(math.ceil(applied_cooldown)) if applied_cooldown > 0 else None)
+                return
+
+            if self._all_keys_in_rate_limit_cooldown(model=model):
+                logger.warning(
+                    f"{prefix}{kind.upper()} rate limited with key {mask_key(api_key)} "
+                    f"({scope_label}, {len(session.tried_keys)}/{len(self.api_keys)} keys tried): {snippet}"
                 )
-                raise HTTPException(
-                    status_code=429,
-                    detail=response_text
-                    or (
-                        f"Rate limit exceeded. Please retry after {fallback_retry_after}s."
-                        if fallback_retry_after
-                        else "Rate limit exceeded."
-                    ),
-                    headers={"Retry-After": fallback_retry_after} if fallback_retry_after else None,
+                self._raise_all_keys_exhausted(
+                    is_stream=is_stream,
+                    model=model,
+                    attempts=session.attempts,
                 )
 
             logger.warning(
-                f"{prefix}Unclassified 429 with key {mask_key(api_key)} ({scope_label}); "
-                f"returning upstream response without retrying: {snippet}"
+                f"{prefix}{kind.upper()} rate limit persisted with key {mask_key(api_key)} "
+                f"({scope_label}, {len(session.tried_keys)}/{len(self.api_keys)} keys tried, "
+                f"max switches={cap}); stopping key rotation: {snippet}"
             )
-            raise HTTPException(
-                status_code=429,
-                detail=response_text,
-                headers={"Retry-After": str(retry_after_header)} if retry_after_header else None,
-            )
+            raise session.last_error
 
         if is_server_error_status(status_code):
-            key_issue_tried.add(api_key)
-            next_transient = transient_attempts + 1
-            if next_transient <= self.max_transient_retries and self._has_available_key(
-                key_issue_tried, model=model
-            ):
-                delay = compute_transient_retry_delay(next_transient)
+            retry_after_header = headers.get("retry-after") if headers else None
+            parsed_retry_after = parse_retry_after_seconds(headers)
+            applied_cooldown = self.mark_key_cooldown(
+                api_key,
+                kind=SERVER_ERROR_COOLDOWN_KIND,
+                retry_after_seconds=parsed_retry_after,
+                model=model,
+            )
+            session.tried_keys.add(api_key)
+            session.last_error_kind = "server_error"
+
+            breaker_cooldown = (
+                self._record_scope_5xx_failure(
+                    model=model,
+                    status_code=status_code,
+                    retry_after_seconds=parsed_retry_after,
+                )
+                if is_availability_error_status(status_code)
+                else 0.0
+            )
+
+            if breaker_cooldown > 0:
+                effective_retry_after = breaker_cooldown
+            elif self._all_keys_in_cooldown(model=model):
+                effective_retry_after = self._min_remaining_cooldown_seconds(model=model)
+            else:
+                effective_retry_after = max(parsed_retry_after or 0.0, applied_cooldown)
+
+            session.last_error = HTTPException(
+                status_code=status_code,
+                detail=response_text,
+                headers=self._build_error_headers(
+                    effective_retry_after if effective_retry_after > 0 else None,
+                    raw_retry_after=str(retry_after_header) if retry_after_header else None,
+                    attempts=session.attempts,
+                ),
+            )
+
+            can_switch = (
+                breaker_cooldown <= 0
+                and session.transient_switches < self.max_transient_retries
+                and session.total_switches < max_total
+                and self._has_available_key(session.tried_keys, model=model)
+            )
+            if can_switch:
+                session.transient_switches += 1
+                session.total_switches += 1
                 logger.warning(
                     f"{prefix}HTTP {status_code} (server error, {scope_label}, "
-                    f"key-switch {next_transient}/{self.max_transient_retries}, "
-                    f"{len(key_issue_tried)}/{len(self.api_keys)} keys tried, wait {delay:.2f}s) "
+                    f"key-switch {session.transient_switches}/{self.max_transient_retries}, "
+                    f"{len(session.tried_keys)}/{len(self.api_keys)} keys tried) "
                     f"with key {mask_key(api_key)}: {sanitize_log_snippet(response_text)}"
                 )
-                return next_transient, tpm_attempts, rpm_attempts, delay
+                return
 
             logger.error(
                 f"{prefix}HTTP {status_code} persisted ({scope_label}) with key {mask_key(api_key)} "
-                f"({len(key_issue_tried)}/{len(self.api_keys)} keys tried, max retries={self.max_transient_retries}): "
+                f"({len(session.tried_keys)}/{len(self.api_keys)} keys tried, max retries={self.max_transient_retries}): "
                 f"{sanitize_log_snippet(response_text)}"
             )
-            raise HTTPException(status_code=status_code, detail=response_text)
+            raise session.last_error
 
         logger.error(
             f"{prefix}Non-recoverable HTTP {status_code} ({scope_label}) with key {mask_key(api_key)}: "
             f"{response_text[:200]}"
         )
-        raise HTTPException(status_code=status_code, detail=response_text)
+        retry_after_header = headers.get("retry-after") if headers else None
+        should_retry = False if 400 <= status_code < 500 and status_code != 408 else None
+        raise HTTPException(
+            status_code=status_code,
+            detail=response_text,
+            headers=self._build_error_headers(
+                raw_retry_after=str(retry_after_header) if retry_after_header else None,
+                attempts=session.attempts,
+                should_retry=should_retry,
+            ),
+        )
+
+    def _record_transport_error(
+        self,
+        exc: Exception,
+        api_key: str | None,
+        session: _RetrySession,
+        *,
+        is_stream: bool,
+        model: str = DEFAULT_MODEL_SCOPE,
+        phase_label: str = "request",
+    ) -> bool:
+        norm_model = self._normalize_scope_model(model)
+        scope_label = self._format_scope_log(model, norm_model)
+        max_total = self._max_total_switches()
+
+        applied_cooldown = 0.0
+        if api_key is not None:
+            applied_cooldown = self.mark_key_cooldown(
+                api_key,
+                kind=SERVER_ERROR_COOLDOWN_KIND,
+                model=model,
+            )
+            session.tried_keys.add(api_key)
+
+        breaker_cooldown = self._record_scope_5xx_failure(model=model, status_code=502)
+        if breaker_cooldown > 0:
+            effective_retry_after = breaker_cooldown
+        elif self._all_keys_in_cooldown(model=model):
+            effective_retry_after = self._min_remaining_cooldown_seconds(model=model)
+        else:
+            effective_retry_after = applied_cooldown
+
+        err_detail = str(exc) or type(exc).__name__
+        detail_prefix = "Upstream streaming request failed" if is_stream else "Upstream request failed"
+        session.last_error_kind = "server_error"
+        session.last_error = HTTPException(
+            status_code=502,
+            detail=f"{detail_prefix}: {err_detail}",
+            headers=self._build_error_headers(
+                effective_retry_after if effective_retry_after > 0 else None,
+                attempts=session.attempts,
+            ),
+        )
+
+        can_switch = (
+            breaker_cooldown <= 0
+            and session.transient_switches < self.max_transient_retries
+            and session.total_switches < max_total
+            and self._has_available_key(session.tried_keys, model=model)
+        )
+        key_info = f" with key {mask_key(api_key)}" if api_key else ""
+        if can_switch:
+            session.transient_switches += 1
+            session.total_switches += 1
+            logger.warning(
+                f"{'[Stream] ' if is_stream else ''}[upstream={self.name}] {phase_label} "
+                f"(key-switch {session.transient_switches}/{self.max_transient_retries}, "
+                f"{len(session.tried_keys)}/{len(self.api_keys)} keys tried){key_info}: {err_detail}"
+            )
+            return True
+
+        logger.error(
+            f"{'[Stream] ' if is_stream else ''}Unexpected error ({scope_label}){key_info}: {err_detail}"
+        )
+        return False
 
     def _format_stream_error_payload(self, exc: object) -> dict:
         if isinstance(exc, HTTPException):
@@ -904,26 +1191,17 @@ class UpstreamRuntime:
     async def call_with_retry(self, path: str, body: dict | None = None, method: str = "POST"):
         model = normalize_model_name(body)
         scope_label = self._format_scope_log(model, self._normalize_scope_model(model))
-        key_issue_tried: set[str] = set()
-        transient_attempts = 0
-        tpm_attempts = 0
-        rpm_attempts = 0
-        attempt = 0
-        pending_delay = 0.0
-        last_transient_exc: HTTPException | None = None
-        last_rate_limit_exc: HTTPException | None = None
+        self._check_pre_request_cooldown(is_stream=False, model=model)
+        session = _RetrySession()
 
         while True:
-            api_key = await self._pick_next_key(key_issue_tried, model=model)
+            api_key = await self._pick_next_key(session.tried_keys, model=model)
             if api_key is None:
                 break
 
-            if pending_delay > 0:
-                await asyncio.sleep(pending_delay)
-                pending_delay = 0.0
-
-            attempt += 1
-            logger.info(f"Using API key (attempt {attempt}, {scope_label}): {mask_key(api_key)}")
+            logger.info(
+                f"Using API key (attempt {session.attempts + 1}, {scope_label}): {mask_key(api_key)}"
+            )
             client, owns_client = self._http_client_getter()
 
             try:
@@ -931,9 +1209,10 @@ class UpstreamRuntime:
                     logger.info(
                         f"Key {mask_key(api_key)} ({scope_label}) entered cooldown while waiting; skipping request."
                     )
-                    key_issue_tried.add(api_key)
+                    session.tried_keys.add(api_key)
                     continue
 
+                session.attempts += 1
                 url = f"{self.base_url}{path}"
                 headers = {
                     "Authorization": f"Bearer {api_key}",
@@ -946,7 +1225,7 @@ class UpstreamRuntime:
                     response = await client.post(url, json=body, headers=headers, timeout=req_timeout)
 
                 if response.status_code == 200:
-                    self._reset_key_429_streak(api_key, model=model)
+                    self._record_success(api_key, model=model)
                     logger.info(f"Request successful with key {mask_key(api_key)} ({scope_label})")
                     try:
                         return response.json()
@@ -959,36 +1238,15 @@ class UpstreamRuntime:
                             detail="Invalid JSON response received from upstream.",
                         )
 
-                transient_attempts, tpm_attempts, rpm_attempts, delay = self._handle_upstream_error_response(
+                self._handle_upstream_error_response(
                     response.status_code,
                     response.text,
                     response.headers,
                     api_key,
-                    key_issue_tried,
-                    transient_attempts,
-                    tpm_attempts,
-                    rpm_attempts,
+                    session,
                     is_stream=False,
                     model=model,
                 )
-                if is_server_error_status(response.status_code):
-                    last_transient_exc = HTTPException(
-                        status_code=response.status_code,
-                        detail=response.text,
-                    )
-                    last_rate_limit_exc = None
-                elif response.status_code == 429:
-                    last_transient_exc = None
-                    last_rate_limit_exc = self._build_rate_limit_http_exception(
-                        response.text,
-                        response.headers,
-                        model=model,
-                        api_key=api_key,
-                    )
-                else:
-                    last_transient_exc = None
-                    last_rate_limit_exc = None
-                pending_delay = delay
 
             except HTTPException:
                 raise
@@ -1002,79 +1260,68 @@ class UpstreamRuntime:
                     f"Upstream read timeout ({self.upstream_read_timeout:g}s, {scope_label}) "
                     f"with key {mask_key(api_key)}: {timeout_detail}"
                 )
-                raise HTTPException(status_code=504, detail=f"Upstream request timed out: {timeout_detail}")
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"Upstream request timed out: {timeout_detail}",
+                    headers=self._build_error_headers(attempts=session.attempts),
+                )
 
             except Exception as e:
-                key_issue_tried.add(api_key)
-                transient_attempts += 1
-                err_detail = str(e) or type(e).__name__
-                err_exc = HTTPException(status_code=502, detail=f"Upstream request failed: {err_detail}")
-                logger.error(f"Unexpected error ({scope_label}) with key {mask_key(api_key)}: {err_detail}")
-                if transient_attempts > self.max_transient_retries or not self._has_available_key(
-                    key_issue_tried, model=model
-                ):
-                    raise err_exc
-                last_transient_exc = err_exc
-                last_rate_limit_exc = None
-                pending_delay = compute_transient_retry_delay(transient_attempts)
+                should_retry = self._record_transport_error(
+                    e,
+                    api_key,
+                    session,
+                    is_stream=False,
+                    model=model,
+                    phase_label="Transport error",
+                )
+                if not should_retry:
+                    assert session.last_error is not None
+                    raise session.last_error
 
             finally:
                 if owns_client:
                     with anyio.CancelScope(shield=True):
                         await client.aclose()
 
-        if last_transient_exc is not None:
-            raise last_transient_exc
-        if last_rate_limit_exc is not None and not self._all_keys_in_cooldown(model=model):
-            raise last_rate_limit_exc
-        self._raise_all_keys_exhausted(is_stream=False, model=model)
+        if session.attempts == 0:
+            self._check_pre_request_cooldown(is_stream=False, model=model)
+        if session.last_error is not None:
+            if (
+                session.last_error_kind == "rate_limit"
+                and self._all_keys_in_rate_limit_cooldown(model=model)
+            ):
+                self._raise_all_keys_exhausted(
+                    is_stream=False,
+                    model=model,
+                    attempts=session.attempts,
+                )
+            raise session.last_error
+        self._raise_all_keys_exhausted(
+            is_stream=False,
+            model=model,
+            attempts=session.attempts,
+            from_cooldown=True,
+        )
 
     async def call_streaming_with_retry(self, path: str, body: dict):
         model = normalize_model_name(body)
         scope_label = self._format_scope_log(model, self._normalize_scope_model(model))
-        shared_state = _stream_retry_state.get()
-        if shared_state is not None:
-            key_issue_tried: set[str] = shared_state["key_issue_tried"]
-            transient_attempts: int = shared_state["transient_attempts"]
-            tpm_attempts: int = shared_state["tpm_attempts"]
-            rpm_attempts: int = shared_state["rpm_attempts"]
-            attempt: int = shared_state["attempt"]
-            pending_delay: float = shared_state["pending_delay"]
-            last_transient_exc: HTTPException | None = shared_state["last_transient_exc"]
-            last_rate_limit_exc: HTTPException | None = shared_state["last_rate_limit_exc"]
-        else:
-            key_issue_tried = set()
-            transient_attempts = 0
-            tpm_attempts = 0
-            rpm_attempts = 0
-            attempt = 0
-            pending_delay = 0.0
-            last_transient_exc = None
-            last_rate_limit_exc = None
+        session = _stream_retry_state.get()
+        if session is None:
+            session = _RetrySession()
 
-        def _sync_shared_state() -> None:
-            if shared_state is not None:
-                shared_state["transient_attempts"] = transient_attempts
-                shared_state["tpm_attempts"] = tpm_attempts
-                shared_state["rpm_attempts"] = rpm_attempts
-                shared_state["attempt"] = attempt
-                shared_state["pending_delay"] = pending_delay
-                shared_state["last_transient_exc"] = last_transient_exc
-                shared_state["last_rate_limit_exc"] = last_rate_limit_exc
+        if session.attempts == 0:
+            self._check_pre_request_cooldown(is_stream=True, model=model)
 
         while True:
-            api_key = await self._pick_next_key(key_issue_tried, model=model)
+            api_key = await self._pick_next_key(session.tried_keys, model=model)
             if api_key is None:
                 break
 
-            if pending_delay > 0:
-                await asyncio.sleep(pending_delay)
-                pending_delay = 0.0
-                _sync_shared_state()
-
-            attempt += 1
-            _sync_shared_state()
-            logger.info(f"Using API key (stream, attempt {attempt}, {scope_label}): {mask_key(api_key)}")
+            logger.info(
+                f"Using API key (stream, attempt {session.attempts + 1}, {scope_label}): {mask_key(api_key)}"
+            )
             client, owns_client = self._http_client_getter()
             response = None
 
@@ -1084,9 +1331,10 @@ class UpstreamRuntime:
                     logger.info(
                         f"Key {mask_key(api_key)} ({scope_label}) entered cooldown while waiting; skipping streaming request."
                     )
-                    key_issue_tried.add(api_key)
+                    session.tried_keys.add(api_key)
                     continue
 
+                session.attempts += 1
                 url = f"{self.base_url}{path}"
                 request = client.build_request(
                     "POST",
@@ -1101,12 +1349,10 @@ class UpstreamRuntime:
                 response = await client.send(request, stream=True)
 
                 if response.status_code == 200:
-                    self._reset_key_429_streak(api_key, model=model)
+                    self._record_success(api_key, model=model)
                     logger.info(f"Streaming request successful with key {mask_key(api_key)} ({scope_label})")
-                    pending_delay = 0.0
-                    last_transient_exc = None
-                    last_rate_limit_exc = None
-                    _sync_shared_state()
+                    session.last_error = None
+                    session.last_error_kind = None
                     return response, client, owns_client, api_key
 
                 status_code = response.status_code
@@ -1117,42 +1363,21 @@ class UpstreamRuntime:
                 owns_client = False
                 error_text = error_body.decode(errors="replace")
 
-                transient_attempts, tpm_attempts, rpm_attempts, delay = self._handle_upstream_error_response(
+                self._handle_upstream_error_response(
                     status_code,
                     error_text,
                     resp_headers,
                     api_key,
-                    key_issue_tried,
-                    transient_attempts,
-                    tpm_attempts,
-                    rpm_attempts,
+                    session,
                     is_stream=True,
                     model=model,
                 )
-                if is_server_error_status(status_code):
-                    last_transient_exc = HTTPException(status_code=status_code, detail=error_text)
-                    last_rate_limit_exc = None
-                elif status_code == 429:
-                    last_transient_exc = None
-                    last_rate_limit_exc = self._build_rate_limit_http_exception(
-                        error_text,
-                        resp_headers,
-                        model=model,
-                        api_key=api_key,
-                    )
-                else:
-                    last_transient_exc = None
-                    last_rate_limit_exc = None
-                pending_delay = delay
-                _sync_shared_state()
 
             except HTTPException:
-                _sync_shared_state()
                 await _close_stream_resources(response, client, owns_client)
                 raise
 
             except httpx.ReadTimeout as e:
-                _sync_shared_state()
                 await _close_stream_resources(response, client, owns_client)
                 timeout_detail = str(e) or f"read timeout after {self.upstream_read_timeout:g}s"
                 logger.error(
@@ -1162,41 +1387,46 @@ class UpstreamRuntime:
                 raise HTTPException(
                     status_code=504,
                     detail=f"Upstream streaming request timed out: {timeout_detail}",
+                    headers=self._build_error_headers(attempts=session.attempts),
                 )
 
             except asyncio.CancelledError:
-                _sync_shared_state()
                 await _close_stream_resources(response, client, owns_client)
                 raise
 
             except Exception as e:
                 await _close_stream_resources(response, client, owns_client)
-                key_issue_tried.add(api_key)
-                transient_attempts += 1
-                err_detail = str(e) or type(e).__name__
-                err_exc = HTTPException(
-                    status_code=502,
-                    detail=f"Upstream streaming request failed: {err_detail}",
+                should_retry = self._record_transport_error(
+                    e,
+                    api_key,
+                    session,
+                    is_stream=True,
+                    model=model,
+                    phase_label="Streaming transport error",
                 )
-                logger.error(
-                    f"Unexpected streaming error ({scope_label}) with key {mask_key(api_key)}: {err_detail}"
-                )
-                if transient_attempts > self.max_transient_retries or not self._has_available_key(
-                    key_issue_tried, model=model
-                ):
-                    _sync_shared_state()
-                    raise err_exc
-                last_transient_exc = err_exc
-                last_rate_limit_exc = None
-                pending_delay = compute_transient_retry_delay(transient_attempts)
-                _sync_shared_state()
+                if not should_retry:
+                    assert session.last_error is not None
+                    raise session.last_error
 
-        _sync_shared_state()
-        if last_transient_exc is not None:
-            raise last_transient_exc
-        if last_rate_limit_exc is not None and not self._all_keys_in_cooldown(model=model):
-            raise last_rate_limit_exc
-        self._raise_all_keys_exhausted(is_stream=True, model=model)
+        if session.attempts == 0:
+            self._check_pre_request_cooldown(is_stream=True, model=model)
+        if session.last_error is not None:
+            if (
+                session.last_error_kind == "rate_limit"
+                and self._all_keys_in_rate_limit_cooldown(model=model)
+            ):
+                self._raise_all_keys_exhausted(
+                    is_stream=True,
+                    model=model,
+                    attempts=session.attempts,
+                )
+            raise session.last_error
+        self._raise_all_keys_exhausted(
+            is_stream=True,
+            model=model,
+            attempts=session.attempts,
+            from_cooldown=True,
+        )
 
     async def stream_chat_completion_response(
         self,
@@ -1220,21 +1450,13 @@ class UpstreamRuntime:
         disconnect_reason: str | None = None
         done_enqueued = False
         saw_done_sent = False
+        headers_received = asyncio.Event()
 
         async def upstream_runner() -> None:
             nonlocal done_enqueued
-            retry_state = {
-                "key_issue_tried": set(),
-                "transient_attempts": 0,
-                "tpm_attempts": 0,
-                "rpm_attempts": 0,
-                "attempt": 0,
-                "pending_delay": 0.0,
-                "last_transient_exc": None,
-                "last_rate_limit_exc": None,
-            }
+            retry_session = _RetrySession()
             has_emitted_data = False
-            state_token = _stream_retry_state.set(retry_state)
+            state_token = _stream_retry_state.set(retry_session)
 
             try:
                 while True:
@@ -1291,6 +1513,7 @@ class UpstreamRuntime:
                         response, client, owns_client, used_api_key = await self.call_streaming_with_retry(
                             "/chat/completions", body
                         )
+                        headers_received.set()
 
                         async for line in response.aiter_lines():
                             if line:
@@ -1407,32 +1630,15 @@ class UpstreamRuntime:
                         return
 
                     except httpx.TransportError as exc:
-                        if used_api_key is not None:
-                            retry_state["key_issue_tried"].add(used_api_key)
-                        next_transient = retry_state["transient_attempts"] + 1
-                        if (
-                            not has_emitted_data
-                            and next_transient <= self.max_transient_retries
-                            and self._has_available_key(
-                                retry_state["key_issue_tried"], model=stream_model
-                            )
+                        if not has_emitted_data and self._record_transport_error(
+                            exc,
+                            used_api_key,
+                            retry_session,
+                            is_stream=True,
+                            model=stream_model,
+                            phase_label="Pre-chunk transport error",
                         ):
-                            retry_state["transient_attempts"] = next_transient
-                            delay = compute_transient_retry_delay(next_transient)
-                            err_detail = str(exc) or type(exc).__name__
-                            retry_state["last_transient_exc"] = HTTPException(
-                                status_code=502,
-                                detail=f"Upstream streaming request failed: {err_detail}",
-                            )
-                            retry_state["last_rate_limit_exc"] = None
-                            retry_state["pending_delay"] = delay
-                            key_info = f" with key {mask_key(used_api_key)}" if used_api_key else ""
-                            logger.warning(
-                                f"[Stream] [upstream={self.name}] Pre-chunk transport error "
-                                f"(key-switch {next_transient}/{self.max_transient_retries}, "
-                                f"{len(retry_state['key_issue_tried'])}/{len(self.api_keys)} keys tried, "
-                                f"wait {delay:.2f}s){key_info}: {exc}"
-                            )
+                            headers_received.clear()
                             await _close_stream_resources(response, client, owns_client)
                             response = None
                             client = None
@@ -1440,7 +1646,6 @@ class UpstreamRuntime:
                             continue
 
                         err_detail = str(exc) or type(exc).__name__
-                        logger.error(f"[upstream={self.name}] Error during streaming: {err_detail}")
                         if event_lines and anthropic_converter is None:
                             if any(not item.startswith(":") for item in event_lines):
                                 has_emitted_data = True
@@ -1450,6 +1655,8 @@ class UpstreamRuntime:
                             event_lines.clear()
                         if has_emitted_data:
                             await queue.put(("error", exc))
+                        elif retry_session.last_error is not None:
+                            await queue.put(("error", retry_session.last_error))
                         else:
                             await queue.put(
                                 (
@@ -1457,6 +1664,7 @@ class UpstreamRuntime:
                                     HTTPException(
                                         status_code=502,
                                         detail=f"Upstream streaming request failed: {err_detail}",
+                                        headers=self._build_error_headers(attempts=retry_session.attempts),
                                     ),
                                 )
                             )
@@ -1515,41 +1723,108 @@ class UpstreamRuntime:
         initial_item: tuple[str, object] | None = None
         send_initial_keepalive = False
 
-        if pre_wait > 0:
+        if heartbeat_interval <= 0 or pre_wait > 0:
             get_task = asyncio.create_task(queue.get())
-            deadline = time.monotonic() + pre_wait
             done: set[asyncio.Task] = set()
+            headers_task: asyncio.Task[bool] | None = None
             try:
-                while True:
-                    wait_tasks: set[asyncio.Task] = {get_task}
-                    if disconnect_task is not None and not disconnect_task.done():
-                        wait_tasks.add(disconnect_task)
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        done = set()
+                if heartbeat_interval > 0:
+                    deadline = time.monotonic() + pre_wait
+                    while True:
+                        wait_tasks: set[asyncio.Task] = {get_task}
+                        if disconnect_task is not None and not disconnect_task.done():
+                            wait_tasks.add(disconnect_task)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            done = set()
+                            break
+                        done, _ = await asyncio.wait(
+                            wait_tasks,
+                            timeout=remaining,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
+                            break
+                        if get_task in done:
+                            break
+                        if disconnect_task is not None and disconnect_task in done:
+                            continue
                         break
-                    done, _ = await asyncio.wait(
-                        wait_tasks,
-                        timeout=remaining,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
-                        break
-                    if get_task in done:
-                        break
-                    if disconnect_task is not None and disconnect_task in done:
-                        continue
-                    break
+                else:
+                    # Heartbeat disabled: never flush HTTP 200 OK while still retrying 429/503;
+                    # wait until upstream either returns 200 OK headers or fails with an error.
+                    while True:
+                        if not headers_received.is_set():
+                            headers_task = asyncio.create_task(headers_received.wait())
+                            wait_tasks_hdr: set[asyncio.Task] = {get_task, headers_task}
+                            if disconnect_task is not None and not disconnect_task.done():
+                                wait_tasks_hdr.add(disconnect_task)
+                            done, _ = await asyncio.wait(
+                                wait_tasks_hdr,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if not headers_task.done():
+                                headers_task.cancel()
+                            with anyio.CancelScope(shield=True):
+                                await asyncio.gather(headers_task, return_exceptions=True)
+                            headers_task = None
+                            if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
+                                break
+                            if get_task in done:
+                                break
+                            if headers_received.is_set():
+                                if pre_wait <= 0:
+                                    done = set()
+                                    break
+                                continue
+                            continue
+
+                        if pre_wait <= 0:
+                            done = set()
+                            break
+
+                        deadline = time.monotonic() + pre_wait
+                        while True:
+                            wait_tasks_chunk: set[asyncio.Task] = {get_task}
+                            if disconnect_task is not None and not disconnect_task.done():
+                                wait_tasks_chunk.add(disconnect_task)
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                done = set()
+                                break
+                            done, _ = await asyncio.wait(
+                                wait_tasks_chunk,
+                                timeout=remaining,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
+                                break
+                            if get_task in done:
+                                break
+                            if disconnect_task is not None and disconnect_task in done:
+                                continue
+                            break
+
+                        if (
+                            (disconnect_task is not None and disconnect_task in done and disconnected_by_watch)
+                            or get_task in done
+                            or headers_received.is_set()
+                        ):
+                            break
             except BaseException:
                 if disconnect_reason is None:
                     disconnect_reason = "pre_wait_cancelled"
                 cancel_upstream()
+                if headers_task is not None and not headers_task.done():
+                    headers_task.cancel()
                 if disconnect_task is not None and not disconnect_task.done():
                     disconnect_task.cancel()
                 if not get_task.done():
                     get_task.cancel()
                 with anyio.CancelScope(shield=True):
                     abort_tasks: list[asyncio.Task] = [upstream_task, get_task]
+                    if headers_task is not None:
+                        abort_tasks.append(headers_task)
                     if disconnect_task is not None:
                         abort_tasks.append(disconnect_task)
                     await asyncio.gather(*abort_tasks, return_exceptions=True)

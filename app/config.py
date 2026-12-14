@@ -52,6 +52,7 @@ class UpstreamConfig(BaseModel):
     key_throttle_interval: Optional[float] = None
     rpm_cooldown_seconds: Optional[float] = None
     rpd_cooldown_seconds: Optional[float] = None
+    server_error_cooldown_seconds: Optional[float] = None
     max_rpm_key_retries: Optional[int] = None
     max_tpm_key_retries: Optional[int] = None
     max_transient_retries: Optional[int] = None
@@ -124,6 +125,7 @@ class UpstreamConfig(BaseModel):
         "key_throttle_interval",
         "rpm_cooldown_seconds",
         "rpd_cooldown_seconds",
+        "server_error_cooldown_seconds",
         "sse_heartbeat_interval",
         "stream_pre_response_wait",
     )
@@ -171,11 +173,12 @@ class Settings(BaseSettings):
     ANTHROPIC_MODEL_MAP: Dict[str, str] = {}  # 可选：Anthropic 接口模型名到上游模型名的映射
     GLOBAL_THROTTLE_INTERVAL: float = 1.0  # 全局最小发送间隔（秒）
     KEY_THROTTLE_INTERVAL: float = 6.0     # 同一 Key 最小使用间隔（秒）
-    RPM_COOLDOWN_SECONDS: float = 60.0     # RPM 429 触发后该 key 的冷却时长（秒）
-    RPD_COOLDOWN_SECONDS: float = 3600.0   # RPD 429 触发后该 key 的冷却时长（秒）
-    MAX_RPM_KEY_RETRIES: int = 2           # RPM/RPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
-    MAX_TPM_KEY_RETRIES: int = 2           # TPM/TPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
-    MAX_TRANSIENT_RETRIES: int = 1         # 服务端报错（5xx）与瞬时网络故障时最多切换不同 Key 重试的次数（0 表示不重试）
+    RPM_COOLDOWN_SECONDS: float = 120.0            # RPM/TPM/通用 429 触发后该 key 的基础冷却时长（秒，连续触发指数退避）
+    RPD_COOLDOWN_SECONDS: float = 14400.0          # RPD/TPD 每日限额 429 触发后该 key 的长冷却时长（秒）
+    SERVER_ERROR_COOLDOWN_SECONDS: float = 120.0   # 5xx（如 503）/瞬时网络异常触发后的基础冷却时长（秒，连续触发指数退避）
+    MAX_RPM_KEY_RETRIES: int = 2                   # RPM/RPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
+    MAX_TPM_KEY_RETRIES: int = 2                   # TPM/TPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
+    MAX_TRANSIENT_RETRIES: int = 1                 # 服务端报错（5xx）与瞬时网络故障时最多切换不同 Key 重试的次数（0 表示不重试）
     RATE_LIMIT_PER_MODEL: bool = False     # 是否按 (Key, Model) 独立统计限频、冷却与轮询；默认 false 按整个 Key（账号）合并统计，更安全
     UPSTREAM_READ_TIMEOUT: float = 600.0   # 上游读取超时时长（秒）
     SSE_HEARTBEAT_INTERVAL: float = 0.0   # 流式等待/保活 SSE 心跳间隔（秒，默认 0 表示禁用）
@@ -258,6 +261,7 @@ class Settings(BaseSettings):
         "KEY_THROTTLE_INTERVAL",
         "RPM_COOLDOWN_SECONDS",
         "RPD_COOLDOWN_SECONDS",
+        "SERVER_ERROR_COOLDOWN_SECONDS",
         "SSE_HEARTBEAT_INTERVAL",
         "STREAM_PRE_RESPONSE_WAIT",
     )
@@ -365,6 +369,11 @@ class Settings(BaseSettings):
                     upstream.rpd_cooldown_seconds
                     if upstream.rpd_cooldown_seconds is not None
                     else self.RPD_COOLDOWN_SECONDS
+                ),
+                "server_error_cooldown_seconds": (
+                    upstream.server_error_cooldown_seconds
+                    if upstream.server_error_cooldown_seconds is not None
+                    else self.SERVER_ERROR_COOLDOWN_SECONDS
                 ),
                 "max_rpm_key_retries": (
                     upstream.max_rpm_key_retries

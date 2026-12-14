@@ -47,18 +47,19 @@
 默认会对以下状态码进行重试：
 
 - `429`：自动区分为以下几类限流（默认 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并统计；设为 `true` 时按 `(Key, Model)` 独立统计；当所有 Key 均处于冷却中时，直接快速返回 `429` 与 `Retry-After`，不再强行探测冷却中的 Key）：
-  - `RPM`（每分钟/每秒请求频率超限）：标记当前冷却（优先参考上游 `Retry-After`，否则使用 `RPM_COOLDOWN_SECONDS`，且同一 Key 连续触发 `429` 时冷却时长按指数翻倍退避，收到 `200 OK` 后清零），并在 `MAX_RPM_KEY_RETRIES`（默认 `2` 次）上限内尝试切换下一个 Key
-  - `RPD`（每日请求数超限，如 Gemini `RequestsPerDay`）：标记当前长冷却（优先参考上游 `Retry-After`，否则使用 `RPD_COOLDOWN_SECONDS`），在 `MAX_RPM_KEY_RETRIES` 上限内尝试切换下一个 Key；若所有 Key 均处于冷却中，则直接快速返回 `429` 与 `Retry-After`，避免反复探活刷新冷却时间
-  - `TPM` / `TPD`（分钟/每日 Token 累计超限）：标记当前冷却（TPM 用短冷却并支持连续退避、TPD 用长冷却），并在 `MAX_TPM_KEY_RETRIES`（默认 `2` 次）上限内尝试切换跨项目 Key；超过切换上限则停止继续轮询，防止触发未知账号级风控或重复打爆全部 Key
-  - `request_too_large`（单次请求体超过上限，如 `Requested > Limit`）、`quota_exhausted`（账单/硬配额耗尽）或无法分类的 `429`：立即停止轮询，将上游错误透传返回给下游
-- 任何 HTTP `5xx` 服务端报错及上游网络/连接异常：为避免在同一个 Key 上重试消耗使用限额次数，不再在原 Key 上重试，而是采用带随机抖动的轻度指数退避（基准 `2s`、上限 `15s`、`±20%` 抖动）切换到**不同 Key** 最多重试 `MAX_TRANSIENT_RETRIES`（默认 `1`，最小可设为 `0` 不重试）次；若已无其他可用 Key 或达到次数上限，则直接返回真实服务端错误
-- `401`、`403`、`408` 等非临时性客户端/鉴权错误：直接透传返回，不再重试或换 Key
+  - `RPM` / `TPM` / 其他通用 `429`：标记当前 Key 短冷却（取 `max(上游 Retry-After, RPM_COOLDOWN_SECONDS * 2^(连续次数-1))`，默认基础冷却 `120s`，收到 `200 OK` 后清零），并在 `MAX_RPM_KEY_RETRIES`（默认 `2` 次，与 `MAX_TPM_KEY_RETRIES` 共享单次请求 429 切换预算）上限内立即尝试切换下一个可用 Key
+  - `RPD` / `TPD`（每日请求或 Token 数超限，如 Gemini `RequestsPerDay`）：标记当前长冷却（取 `max(上游 Retry-After, RPD_COOLDOWN_SECONDS)`，默认 `14400s`），在切换上限内尝试切换下一个 Key；若所有 Key 均处于长冷却中，则直接快速返回 `429`、`Retry-After` 与 `X-Should-Retry: false`，避免下游 SDK 无效重试
+  - `request_too_large`（单次请求体超过上限，如 `Requested > Limit`）或 `quota_exhausted`（账单/硬配额耗尽）：立即停止轮询，透传返回 `429` 与 `X-Should-Retry: false`
+- 任何 HTTP `5xx` 服务端报错及上游网络/连接异常（`ReadTimeout` 除外）：
+  - 触发异常的 Key 会被立即标记 `5xx` 冷却（基础时长 `SERVER_ERROR_COOLDOWN_SECONDS`，默认 `120s`，连续触发按指数退避，同时尊重更大的上游 `Retry-After`），并在 `MAX_TRANSIENT_RETRIES`（默认 `1`，最小可设为 `0` 不重试）上限内**立即**切换到不同可用 Key（不再阻塞睡眠 2~15 秒），同时在响应头返回 `Retry-After` 与 `X-Proxy-Attempts` 供下游重试逻辑协同退避
+  - 当同一作用域连续出现 2 次可用性故障（`502`/`503`/`504`/`520+` 或传输异常）时，自动打开作用域级 `5xx` 熔断冷却（同样按 `SERVER_ERROR_COOLDOWN_SECONDS` 指数退避）；在冷却窗口内下游（包括带有自动重试的客户端）的重试会直接快速返回 `503`、`Retry-After` 与 `X-Proxy-Cooldown: true`，不向上游发起无效请求
+- `401`、`403`、`404`、`422` 等非临时性客户端/鉴权错误：直接透传返回并附带 `X-Should-Retry: false`，不再重试或换 Key
 
 上游请求默认超时配置为：连接 `15s`、读取 `600s`（可通过 `UPSTREAM_READ_TIMEOUT` 调整）、写入 `60s`、连接池 `30s`；若发生读取超时，服务会直接返回 `504`（若流式响应已发出 `200 OK` 头，则在流内返回 OpenAI 格式 `504` 错误事件）。
 
 对于流式请求，代理还内置长连接保活与下游断连回收机制：
 
-- 若上游在 `STREAM_PRE_RESPONSE_WAIT`（默认 `2s`）内完成首包或快速失败，代理仍返回真实 HTTP 状态码与 `Retry-After`；若超过该窗口上游仍在思考或重试等待，则立即发送 `200 OK`，并在开启心跳（`SSE_HEARTBEAT_INTERVAL > 0`，默认 `0` 即禁用）时每 `SSE_HEARTBEAT_INTERVAL` 秒按 `SSE_HEARTBEAT_MODE` 发送保活心跳（默认 `comment` 发送 `: keep-alive\n\n`，可选 `empty_delta` 发送空 `delta: {}` 的标准 OpenAI `data:` 分片），防止 Nginx / 客户端空闲断连
+- 当关闭心跳（默认 `SSE_HEARTBEAT_INTERVAL=0`）时，代理会等待上游实际返回 `200 OK` 或错误后再下发响应头，避免在 `429`/`503` 重试期间过早发出 `200 OK` 导致下游客户端失去 HTTP 重试能力；当开启心跳（`SSE_HEARTBEAT_INTERVAL > 0`）且超过 `STREAM_PRE_RESPONSE_WAIT`（默认 `2s`）上游仍在思考或重试等待时，代理会发送 `200 OK` 并每 `SSE_HEARTBEAT_INTERVAL` 秒按 `SSE_HEARTBEAT_MODE` 发送保活心跳（默认 `comment` 发送 `: keep-alive\n\n`，可选 `empty_delta` 发送空 `delta: {}` 的标准 OpenAI `data:` 分片），防止 Nginx / 客户端空闲断连
 - 在 `200 OK` 发出后、首个业务 `data:` 分片发出前，仍会在网关内部透明换 Key / 重试瞬时故障；若所有重试均失败，则在流内下发标准 OpenAI 错误事件与 `data: [DONE]`
 - 全程并发监听下游连接状态（包括等待首包期间与流式传输期间），一旦检测到客户端主动断开，立即取消上游请求 Task 并关闭连接，避免上游长考或配额浪费（非流式请求在等待期间也会联动取消）
 
@@ -120,8 +121,9 @@ GEMINI_INCLUDE_THOUGHTS=false
 ANTHROPIC_MODEL_MAP='{}'
 GLOBAL_THROTTLE_INTERVAL=1.0
 KEY_THROTTLE_INTERVAL=6.0
-RPM_COOLDOWN_SECONDS=60.0
-RPD_COOLDOWN_SECONDS=3600.0
+RPM_COOLDOWN_SECONDS=120.0
+RPD_COOLDOWN_SECONDS=14400.0
+SERVER_ERROR_COOLDOWN_SECONDS=120.0
 MAX_RPM_KEY_RETRIES=2
 MAX_TPM_KEY_RETRIES=2
 MAX_TRANSIENT_RETRIES=1
@@ -142,8 +144,9 @@ STREAM_PRE_RESPONSE_WAIT=2.0
 - `ANTHROPIC_MODEL_MAP`：可选，Anthropic 接口请求模型名到上游模型名的 JSON 映射（默认 `{}`，支持精确匹配与 `"*"` 兜底）。在 Linux Shell、`docker run -e` 或可能被 `source` 的 `.env` 中配置时，**最外层务必用单引号包裹**，避免 Shell 吃掉双引号并展开 `*` 通配符，例如：`ANTHROPIC_MODEL_MAP='{"claude-sonnet-4-20250514":"gpt-4.1","*":"gpt-4o"}'`
 - `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒，默认 `1.0`
 - `KEY_THROTTLE_INTERVAL`：单 Key 两次使用之间的最小间隔（默认 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并计算；设为 `true` 时按 `(Key, Model)` 独立计算），单位秒，默认 `6.0`
-- `RPM_COOLDOWN_SECONDS`：触发 RPM 类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `60.0`
-- `RPD_COOLDOWN_SECONDS`：触发 RPD/TPD（每日请求或 Token 限制）类型 `429` 后记录的 Key 默认冷却时长（若上游返回有效的 `Retry-After` 响应头则优先按其冷却），默认 `3600.0`
+- `RPM_COOLDOWN_SECONDS`：触发 RPM/TPM/通用 `429` 后记录的 Key 基础冷却时长（与上游 `Retry-After` 取较大值，且连续触发时按指数翻倍退避），默认 `120.0`
+- `RPD_COOLDOWN_SECONDS`：触发 RPD/TPD（每日请求或 Token 限制）类型 `429` 后记录的 Key 长冷却时长（与上游 `Retry-After` 取较大值），默认 `14400.0`
+- `SERVER_ERROR_COOLDOWN_SECONDS`：触发 `5xx`（如 `503`）或瞬时网络故障后的基础冷却时长（同时用于单 Key 冷却与连续可用性故障触发的作用域熔断冷却，连续触发按指数退避，且与上游 `Retry-After` 取较大值），默认 `120.0`
 - `MAX_RPM_KEY_RETRIES`：触发 RPM/RPD 类型 `429` 时单次请求最多额外切换的 Key 次数（设为 `0` 表示遇到即立即终止），默认 `2`
 - `MAX_TPM_KEY_RETRIES`：触发 TPM/TPD 类型 `429` 时单次请求最多额外切换的 Key 次数（设为 `0` 表示遇到即立即终止），默认 `2`
 - `MAX_TRANSIENT_RETRIES`：触发任意 `5xx` 服务端报错或上游瞬时网络故障时，单次请求最多切换不同 Key 重试的次数（最小为 `0` 表示不重试），默认 `1`
