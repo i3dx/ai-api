@@ -337,6 +337,17 @@ async def _is_request_disconnected(request: Request | None) -> bool:
         return False
 
 
+def _is_terminal_sse_chunk(payload: object, *, is_anthropic: bool) -> bool:
+    if not isinstance(payload, str) or not payload:
+        return False
+    if is_anthropic:
+        return "event: message_stop\n" in payload or "event: message_stop\r\n" in payload
+    return any(
+        line.startswith("data:") and line[5:].strip() == "[DONE]"
+        for line in payload.splitlines()
+    )
+
+
 class UpstreamRuntime:
     """Isolated runtime state (keys, throttling, cooldowns, retries, streaming) for a single upstream."""
 
@@ -1207,8 +1218,11 @@ class UpstreamRuntime:
             pre_wait = min(pre_wait, heartbeat_interval)
         heartbeats_sent = 0
         disconnect_reason: str | None = None
+        done_enqueued = False
+        saw_done_sent = False
 
         async def upstream_runner() -> None:
+            nonlocal done_enqueued
             retry_state = {
                 "key_issue_tried": set(),
                 "transient_attempts": 0,
@@ -1231,53 +1245,17 @@ class UpstreamRuntime:
                     pending_tool_calls: dict[tuple[int, int], dict] = {}
                     stream_state: dict = {}
                     event_lines: list[str] = []
+                    logged_finished = False
+                    done_enqueued = False
                     anthropic_converter = (
                         AnthropicStreamConverter(anthropic_model) if is_anthropic else None
                     )
 
-                    try:
-                        response, client, owns_client, used_api_key = await self.call_streaming_with_retry(
-                            "/chat/completions", body
-                        )
-
-                        async for line in response.aiter_lines():
-                            if line:
-                                if is_gemini:
-                                    line = process_stream_line_for_gemini(
-                                        line, pending_tool_calls, stream_state
-                                    )
-                                elif line.startswith("data:") and line[5:].strip() == "[DONE]":
-                                    stream_state["saw_done"] = True
-
-                                if anthropic_converter is not None:
-                                    if line.startswith("data:"):
-                                        for frame in anthropic_converter.process_openai_line(line):
-                                            has_emitted_data = True
-                                            await queue.put(("chunk", frame))
-                                    continue
-
-                                event_lines.append(line)
-                            elif event_lines:
-                                if any(not item.startswith(":") for item in event_lines):
-                                    has_emitted_data = True
-                                    await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
-                                else:
-                                    await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
-                                event_lines.clear()
-
-                        if anthropic_converter is not None:
-                            for frame in anthropic_converter.finish():
-                                has_emitted_data = True
-                                await queue.put(("chunk", frame))
-                            stream_state["saw_done"] = True
-                        elif event_lines:
-                            if any(not item.startswith(":") for item in event_lines):
-                                has_emitted_data = True
-                                await queue.put(("chunk", "\n".join(event_lines) + "\n\n"))
-                            else:
-                                await queue.put(("comment", "\n".join(event_lines) + "\n\n"))
-                            event_lines.clear()
-
+                    def _log_stream_finished() -> None:
+                        nonlocal logged_finished
+                        if logged_finished or used_api_key is None:
+                            return
+                        logged_finished = True
                         if is_gemini:
                             if stream_state.get("normalized_index") or stream_state.get(
                                 "normalized_finish_reason"
@@ -1308,10 +1286,77 @@ class UpstreamRuntime:
                         logger.info(
                             f"[upstream={self.name}] Streaming completely finished with key {mask_key(used_api_key)}"
                         )
+
+                    try:
+                        response, client, owns_client, used_api_key = await self.call_streaming_with_retry(
+                            "/chat/completions", body
+                        )
+
+                        async for line in response.aiter_lines():
+                            if line:
+                                if is_gemini:
+                                    line = process_stream_line_for_gemini(
+                                        line, pending_tool_calls, stream_state
+                                    )
+                                if line.startswith("data:") and line[5:].strip() == "[DONE]":
+                                    stream_state["saw_done"] = True
+
+                                if anthropic_converter is not None:
+                                    if line.startswith("data:"):
+                                        frames = anthropic_converter.process_openai_line(line)
+                                        if anthropic_converter.finished:
+                                            stream_state["saw_done"] = True
+                                        for frame in frames:
+                                            has_emitted_data = True
+                                            await queue.put(("chunk", frame))
+                                        if anthropic_converter.finished:
+                                            done_enqueued = True
+                                            break
+                                    continue
+
+                                event_lines.append(line)
+                            elif event_lines:
+                                is_data_event = any(not item.startswith(":") for item in event_lines)
+                                payload_text = "\n".join(event_lines) + "\n\n"
+                                event_lines.clear()
+                                is_done_event = is_data_event and bool(stream_state.get("saw_done"))
+                                if is_data_event:
+                                    has_emitted_data = True
+                                    await queue.put(("chunk", payload_text))
+                                else:
+                                    await queue.put(("comment", payload_text))
+                                if is_done_event:
+                                    done_enqueued = True
+                                    break
+
+                        if anthropic_converter is not None:
+                            if not anthropic_converter.finished:
+                                for frame in anthropic_converter.finish():
+                                    has_emitted_data = True
+                                    await queue.put(("chunk", frame))
+                            stream_state["saw_done"] = True
+                            done_enqueued = True
+                        elif event_lines:
+                            is_data_event = any(not item.startswith(":") for item in event_lines)
+                            payload_text = "\n".join(event_lines) + "\n\n"
+                            event_lines.clear()
+                            is_done_event = is_data_event and bool(stream_state.get("saw_done"))
+                            if is_data_event:
+                                has_emitted_data = True
+                                await queue.put(("chunk", payload_text))
+                            else:
+                                await queue.put(("comment", payload_text))
+                            if is_done_event:
+                                done_enqueued = True
+
+                        _log_stream_finished()
                         await queue.put(("eof", bool(stream_state.get("saw_done"))))
                         return
 
                     except asyncio.CancelledError:
+                        if done_enqueued or saw_done_sent:
+                            _log_stream_finished()
+                            return
                         elapsed = time.monotonic() - stream_started_at
                         diag_parts = [
                             f"upstream={self.name}",
@@ -1450,7 +1495,11 @@ class UpstreamRuntime:
         async def watch_client_disconnect() -> None:
             nonlocal disconnected_by_watch, disconnect_reason
             while not upstream_task.done():
+                if saw_done_sent or done_enqueued:
+                    return
                 if await _is_request_disconnected(request):
+                    if saw_done_sent or done_enqueued:
+                        return
                     disconnected_by_watch = True
                     if disconnect_reason is None:
                         disconnect_reason = "watch_poll"
@@ -1544,16 +1593,16 @@ class UpstreamRuntime:
             send_initial_keepalive = heartbeat_interval > 0
 
         async def generate():
-            nonlocal get_task, heartbeats_sent, disconnect_reason
+            nonlocal get_task, heartbeats_sent, disconnect_reason, saw_done_sent
             client_disconnected = False
-            saw_done_sent = False
             try:
                 if send_initial_keepalive:
                     if await _is_request_disconnected(request):
-                        client_disconnected = True
-                        if disconnect_reason is None:
-                            disconnect_reason = "initial_heartbeat_check"
-                        cancel_upstream()
+                        if not saw_done_sent and not done_enqueued:
+                            client_disconnected = True
+                            if disconnect_reason is None:
+                                disconnect_reason = "initial_heartbeat_check"
+                            cancel_upstream()
                         return
                     heartbeats_sent += 1
                     yield (
@@ -1575,15 +1624,21 @@ class UpstreamRuntime:
                             err_payload = self._format_stream_error_payload(payload)
                             yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                         return
+                    is_terminal_chunk = kind == "chunk" and _is_terminal_sse_chunk(
+                        payload, is_anthropic=is_anthropic
+                    )
                     yield payload
+                    if is_terminal_chunk:
+                        saw_done_sent = True
 
                 next_heartbeat_at = (
                     time.monotonic() + heartbeat_interval if heartbeat_interval > 0 else None
                 )
                 while True:
                     if disconnected_by_watch:
-                        client_disconnected = True
-                        cancel_upstream()
+                        if not saw_done_sent and not done_enqueued:
+                            client_disconnected = True
+                            cancel_upstream()
                         break
 
                     if get_task is None:
@@ -1605,8 +1660,9 @@ class UpstreamRuntime:
                     )
 
                     if disconnect_task is not None and disconnect_task in done and disconnected_by_watch:
-                        client_disconnected = True
-                        cancel_upstream()
+                        if not saw_done_sent and not done_enqueued:
+                            client_disconnected = True
+                            cancel_upstream()
                         break
 
                     if get_task in done:
@@ -1614,7 +1670,7 @@ class UpstreamRuntime:
                         get_task = None
 
                         if kind == "eof":
-                            saw_done_sent = bool(payload)
+                            saw_done_sent = saw_done_sent or bool(payload)
                             break
                         if kind == "error":
                             if is_anthropic:
@@ -1624,7 +1680,12 @@ class UpstreamRuntime:
                                 err_payload = self._format_stream_error_payload(payload)
                                 yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                             break
+                        is_terminal_chunk = kind == "chunk" and _is_terminal_sse_chunk(
+                            payload, is_anthropic=is_anthropic
+                        )
                         yield payload
+                        if is_terminal_chunk:
+                            saw_done_sent = True
                         if heartbeat_interval > 0 and (
                             kind != "comment" or heartbeat_mode != "empty_delta"
                         ):
@@ -1635,10 +1696,11 @@ class UpstreamRuntime:
                         continue
 
                     if await _is_request_disconnected(request):
-                        client_disconnected = True
-                        if disconnect_reason is None:
-                            disconnect_reason = "heartbeat_check"
-                        cancel_upstream()
+                        if not saw_done_sent and not done_enqueued:
+                            client_disconnected = True
+                            if disconnect_reason is None:
+                                disconnect_reason = "heartbeat_check"
+                            cancel_upstream()
                         break
                     if heartbeat_interval > 0:
                         heartbeats_sent += 1
@@ -1651,18 +1713,20 @@ class UpstreamRuntime:
 
             except (GeneratorExit, asyncio.CancelledError):
                 client_disconnected = True
-                if disconnect_reason is None:
-                    disconnect_reason = "stream_cancelled"
-                cancel_upstream()
+                if not saw_done_sent and not done_enqueued:
+                    if disconnect_reason is None:
+                        disconnect_reason = "stream_cancelled"
+                    cancel_upstream()
                 raise
             finally:
                 if disconnect_task is not None and not disconnect_task.done():
                     disconnect_task.cancel()
                 if get_task is not None and not get_task.done():
                     get_task.cancel()
-                if disconnect_reason is None and not upstream_task.done():
-                    disconnect_reason = "stream_closed"
-                cancel_upstream()
+                if not saw_done_sent and not done_enqueued:
+                    if disconnect_reason is None and not upstream_task.done():
+                        disconnect_reason = "stream_closed"
+                    cancel_upstream()
                 with anyio.CancelScope(shield=True):
                     cleanup_tasks: list[asyncio.Task] = [upstream_task]
                     if get_task is not None:
