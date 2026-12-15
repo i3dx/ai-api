@@ -89,6 +89,7 @@ class UpstreamConfig(BaseModel):
     sse_heartbeat_interval: Optional[float] = None
     sse_heartbeat_mode: Optional[Literal["comment", "empty_delta"]] = None
     stream_pre_response_wait: Optional[float] = None
+    models_cache_ttl_seconds: Optional[float] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -161,6 +162,7 @@ class UpstreamConfig(BaseModel):
         "server_error_cooldown_seconds",
         "sse_heartbeat_interval",
         "stream_pre_response_wait",
+        "models_cache_ttl_seconds",
     )
     @classmethod
     def validate_non_negative_float(cls, value: Optional[float]) -> Optional[float]:
@@ -218,6 +220,7 @@ class Settings(BaseSettings):
     SSE_HEARTBEAT_INTERVAL: float = 0.0   # 流式等待/保活 SSE 心跳间隔（秒，默认 0 表示禁用）
     SSE_HEARTBEAT_MODE: Literal["comment", "empty_delta"] = "comment"  # SSE 心跳帧格式："comment"（: keep-alive）或 "empty_delta"
     STREAM_PRE_RESPONSE_WAIT: float = 2.0  # 流式发送首帧响应头前的宽限等待时长（秒，0 表示立即进入流式心跳）
+    MODELS_CACHE_TTL_SECONDS: float = 86400.0  # /v1/models 模型列表单上游内存缓存时长（秒，默认 86400s 即 1 天，0 表示禁用缓存）
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -303,6 +306,7 @@ class Settings(BaseSettings):
         "SERVER_ERROR_COOLDOWN_SECONDS",
         "SSE_HEARTBEAT_INTERVAL",
         "STREAM_PRE_RESPONSE_WAIT",
+        "MODELS_CACHE_TTL_SECONDS",
     )
     @classmethod
     def validate_non_negative_interval(cls, value: float) -> float:
@@ -458,6 +462,11 @@ class Settings(BaseSettings):
                     upstream.stream_pre_response_wait
                     if upstream.stream_pre_response_wait is not None
                     else self.STREAM_PRE_RESPONSE_WAIT
+                ),
+                "models_cache_ttl_seconds": (
+                    upstream.models_cache_ttl_seconds
+                    if upstream.models_cache_ttl_seconds is not None
+                    else self.MODELS_CACHE_TTL_SECONDS
                 ),
             }
         )

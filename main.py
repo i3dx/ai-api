@@ -236,11 +236,12 @@ def _prefix_models_data(upstream_name: str, payload: object) -> list[dict]:
 async def list_models(
     request: Request,
     upstream: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
     _: str = Depends(verify_authorization),
 ):
     if not router.multi_mode:
         return await _run_with_disconnect_cancel(
-            request, router.ordered[0].call_with_retry("/models", method="GET")
+            request, router.ordered[0].get_models(force_refresh=refresh)
         )
 
     if upstream is not None and upstream.strip():
@@ -254,14 +255,14 @@ async def list_models(
                 ),
             )
         result = await _run_with_disconnect_cancel(
-            request, target.call_with_retry("/models", method="GET")
+            request, target.get_models(force_refresh=refresh)
         )
         if isinstance(result, Response):
             return result
         return {"object": "list", "data": _prefix_models_data(target.name, result)}
 
     async def fetch_all_models():
-        tasks = [u.call_with_retry("/models", method="GET") for u in router.ordered]
+        tasks = [u.get_models(force_refresh=refresh) for u in router.ordered]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         combined: list[dict] = []
         last_error: Exception | None = None

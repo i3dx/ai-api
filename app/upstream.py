@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
+import copy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -46,6 +47,9 @@ DEFAULT_MAX_COOLDOWN_CAP_SECONDS = 1800.0
 AVAILABILITY_ERROR_STATUSES = {502, 503, 504}
 SCOPE_5XX_BREAKER_THRESHOLD = 2
 HALF_OPEN_PROBE_WAIT_SECONDS = 5.0
+DEFAULT_MODELS_CACHE_TTL_SECONDS = 86400.0
+EMPTY_MODELS_CACHE_TTL_SECONDS = 60.0
+MODELS_REFRESH_ERROR_BACKOFF_SECONDS = 60.0
 
 
 @dataclass
@@ -416,6 +420,14 @@ def _is_terminal_sse_chunk(payload: object, *, is_anthropic: bool) -> bool:
     )
 
 
+def _is_cacheable_models_payload(payload: object) -> bool:
+    return (
+        isinstance(payload, dict)
+        and isinstance(payload.get("data"), list)
+        and not payload.get("error")
+    )
+
+
 class UpstreamRuntime:
     """Isolated runtime state (keys, throttling, cooldowns, retries, streaming) for a single upstream."""
 
@@ -445,10 +457,19 @@ class UpstreamRuntime:
         self.sse_heartbeat_interval = float(cfg.sse_heartbeat_interval or 0.0)
         self.sse_heartbeat_mode = str(cfg.sse_heartbeat_mode or "comment").strip().lower()
         self.stream_pre_response_wait = float(cfg.stream_pre_response_wait or 0.0)
+        self.models_cache_ttl_seconds = float(
+            cfg.models_cache_ttl_seconds
+            if cfg.models_cache_ttl_seconds is not None
+            else DEFAULT_MODELS_CACHE_TTL_SECONDS
+        )
 
         self._http_client_getter = http_client_getter
 
         # Per-upstream isolated scheduling / throttling / cooldown state
+        self.models_cache_lock = asyncio.Lock()
+        self._models_cache_payload: dict | None = None
+        self._models_cache_expires_at: float = 0.0
+        self._models_cache_next_retry_at: float = 0.0
         self.model_key_cycles: OrderedDict[str, tuple[tuple[str, ...], Iterator[str]]] = OrderedDict()
         self.key_lock = asyncio.Lock()
         self.global_last_send_time: float | None = None
@@ -1316,6 +1337,85 @@ class UpstreamRuntime:
             }
             return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         return ": keep-alive\n\n"
+
+    def clear_models_cache(self) -> None:
+        self._models_cache_payload = None
+        self._models_cache_expires_at = 0.0
+        self._models_cache_next_retry_at = 0.0
+
+    def _has_fresh_models_cache(self, now: float) -> bool:
+        return self._models_cache_payload is not None and (
+            now < self._models_cache_expires_at or now < self._models_cache_next_retry_at
+        )
+
+    async def get_models(self, *, force_refresh: bool = False):
+        if self.models_cache_ttl_seconds <= 0:
+            return await self.call_with_retry("/models", method="GET")
+
+        now = time.monotonic()
+        if not force_refresh and self._has_fresh_models_cache(now):
+            assert self._models_cache_payload is not None
+            logger.debug(
+                f"[upstream={self.name}] Serving /models from cache "
+                f"({len(self._models_cache_payload['data'])} models)"
+            )
+            return copy.deepcopy(self._models_cache_payload)
+
+        async with self.models_cache_lock:
+            now = time.monotonic()
+            if not force_refresh and self._has_fresh_models_cache(now):
+                assert self._models_cache_payload is not None
+                logger.debug(
+                    f"[upstream={self.name}] Serving /models from cache "
+                    f"({len(self._models_cache_payload['data'])} models)"
+                )
+                return copy.deepcopy(self._models_cache_payload)
+
+            try:
+                payload = await self.call_with_retry("/models", method="GET")
+            except Exception as exc:
+                if not force_refresh and self._models_cache_payload is not None:
+                    retry_backoff = min(
+                        MODELS_REFRESH_ERROR_BACKOFF_SECONDS,
+                        self.models_cache_ttl_seconds,
+                    )
+                    self._models_cache_next_retry_at = time.monotonic() + retry_backoff
+                    logger.warning(
+                        f"[upstream={self.name}] Failed to refresh /models ({exc}); "
+                        f"serving stale cached models for up to {retry_backoff:g}s"
+                    )
+                    return copy.deepcopy(self._models_cache_payload)
+                raise
+
+            if _is_cacheable_models_payload(payload):
+                cached_copy = copy.deepcopy(payload)
+                effective_ttl = (
+                    min(self.models_cache_ttl_seconds, EMPTY_MODELS_CACHE_TTL_SECONDS)
+                    if not cached_copy["data"]
+                    else self.models_cache_ttl_seconds
+                )
+                self._models_cache_payload = cached_copy
+                self._models_cache_expires_at = time.monotonic() + effective_ttl
+                self._models_cache_next_retry_at = 0.0
+                logger.info(
+                    f"[upstream={self.name}] Cached /models list "
+                    f"({len(cached_copy['data'])} models, ttl={effective_ttl:g}s)"
+                )
+                return copy.deepcopy(cached_copy)
+
+            if not force_refresh and self._models_cache_payload is not None:
+                retry_backoff = min(
+                    MODELS_REFRESH_ERROR_BACKOFF_SECONDS,
+                    self.models_cache_ttl_seconds,
+                )
+                self._models_cache_next_retry_at = time.monotonic() + retry_backoff
+                logger.warning(
+                    f"[upstream={self.name}] Upstream returned non-cacheable /models payload; "
+                    f"serving stale cached models for up to {retry_backoff:g}s"
+                )
+                return copy.deepcopy(self._models_cache_payload)
+
+            return payload
 
     async def call_with_retry(self, path: str, body: dict | None = None, method: str = "POST"):
         model = normalize_model_name(body)

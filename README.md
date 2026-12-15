@@ -70,7 +70,7 @@
 - **独立配置与状态隔离**：每个上游单独配置 `name`、`base_url`、`api_keys`，其余所有限频、冷却、重试、超时、心跳、`backend_mode`、`gemini_include_thoughts`、`anthropic_model_map` 均可按上游单独覆盖（省略则继承 `.env` 全局默认值）；各上游的 Key 轮询游标、节流锁与冷却表完全独立。
 - **`<渠道>/<模型>` 前缀路由**：多上游模式下，下游请求统一发往同一个代理地址，并在 `model` 字段中指定前缀（例如 `openai/gpt-4o`、`gemini/gemini-2.5-pro`）。代理剥离前缀后将真实模型名转发给对应上游；缺失前缀或渠道名不存在时直接返回 `400` 错误。
 - **禁止跨上游故障转移**：请求一旦命中某个渠道，只在该渠道自身的 `api_keys` 内轮询与重试；若该渠道全部 Key 受限或上游报错，直接将错误返回给下游，**绝不会回退到其他上游**。
-- **模型列表聚合**：`GET /v1/models` 会汇总所有上游的模型并自动加上 `<渠道>/` 前缀（也支持 `GET /v1/models?upstream=<渠道名>` 单独查询）。
+- **模型列表聚合与缓存**：`GET /v1/models` 会汇总所有上游的模型并自动加上 `<渠道>/` 前缀（也支持 `GET /v1/models?upstream=<渠道名>` 单独查询）；每个上游的模型列表默认在内存中缓存 1 天（`MODELS_CACHE_TTL_SECONDS=86400.0`，支持单上游 `models_cache_ttl_seconds` 覆盖），并发请求自动合并且不缓存错误响应，过期刷新失败时自动兜底返回旧缓存，必要时可通过 `?refresh=true` 强制刷新。
 - **Claude Code 多上游用法**：将 `ANTHROPIC_MODEL` 设为 `<渠道>/<模型>`（如 `gemini/gemini-2.5-pro` 或配合该上游的 `anthropic_model_map` 使用 `openai/claude-sonnet-4-20250514`），即可在同一套 `ANTHROPIC_BASE_URL` 下随时切换不同上游。
 
 ## 兼容后端
@@ -133,6 +133,7 @@ UPSTREAM_READ_TIMEOUT=600.0
 SSE_HEARTBEAT_INTERVAL=0.0
 SSE_HEARTBEAT_MODE="comment"
 STREAM_PRE_RESPONSE_WAIT=2.0
+MODELS_CACHE_TTL_SECONDS=86400.0
 ```
 
 配置项说明：
@@ -157,6 +158,7 @@ STREAM_PRE_RESPONSE_WAIT=2.0
 - `SSE_HEARTBEAT_INTERVAL`：流式响应等待上游或分片静默时向下游发送心跳的间隔，单位秒，默认 `0.0`（默认不启用心跳；设为大于 `0` 如 `15.0` 可开启周期性心跳）
 - `SSE_HEARTBEAT_MODE`：流式心跳帧格式，可选 `comment`（默认，发送标准 SSE 注释 `: keep-alive\n\n`）或 `empty_delta`（发送 `delta: {}` 的标准 OpenAI `chat.completion.chunk` `data:` 帧，适合会忽略注释行且按首个/相邻 `data:` 帧计时超时的客户端或网关）
 - `STREAM_PRE_RESPONSE_WAIT`：流式请求在提前发送 `200 OK` 响应头前等待上游首包/快失败的宽限时间，单位秒，默认 `2.0`（设为 `0` 表示立即返回 `200 OK` 并进入心跳保活）
+- `MODELS_CACHE_TTL_SECONDS`：`/v1/models` 每个上游的模型列表内存缓存有效期，单位秒，默认 `86400.0`（24 小时，设为 `0` 禁用缓存）；支持在多上游配置中按上游单独覆盖 `models_cache_ttl_seconds`，并通过 `GET /v1/models?refresh=true` 按需强制刷新
 - `ENV_FILE`：可选，用于指定另一个环境文件路径，默认 `.env`
 
 ### 3. 本地运行
