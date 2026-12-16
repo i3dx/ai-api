@@ -1,0 +1,134 @@
+name: Manage Docker Image Tags
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: '操作类型：update(覆盖指向) / rename(重命名) / delete(清除)'
+        required: true
+        type: choice
+        default: update
+        options:
+          - update
+          - rename
+          - delete
+      source_tag:
+        description: '源标签（update/rename 时必填，例如 latest 或 v1.0.0）'
+        required: false
+        type: string
+      target_tag:
+        description: '目标标签（update/rename 为新标签，delete 为要清除的标签）'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  manage-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 校验输入参数
+        env:
+          ACTION: ${{ inputs.action }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+        run: |
+          if [ "$ACTION" != "delete" ] && [ -z "$SOURCE_TAG" ]; then
+            echo "❌ 执行 $ACTION 操作时必须填写 source_tag"
+            exit 1
+          fi
+          if [ "$ACTION" = "rename" ] && [ "$SOURCE_TAG" = "$TARGET_TAG" ]; then
+            echo "❌ source_tag 与 target_tag 不能相同"
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 复制/覆盖标签指向 (update 或 rename 第一步)
+        if: inputs.action == 'update' || inputs.action == 'rename'
+        env:
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+        run: |
+          IMAGE_NAME=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          # 保持原 digest 完全不变
+          docker buildx imagetools create \
+            -t "${IMAGE_NAME}:${TARGET_TAG}" \
+            "${IMAGE_NAME}:${SOURCE_TAG}"
+          echo "✅ 已将 ${TARGET_TAG} 指向 ${SOURCE_TAG}（digest 不变）"
+
+      - name: 无损清除指定标签 (delete 或 rename 第二步)
+        if: inputs.action == 'delete' || inputs.action == 'rename'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTION: ${{ inputs.action }}
+          OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          TAG_TO_DELETE: ${{ inputs.action == 'rename' && inputs.source_tag || inputs.target_tag }}
+        run: |
+          IMAGE_NAME=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          PACKAGE_NAME=$(echo "${REPO_NAME}" | tr '[:upper:]' '[:lower:]')
+
+          OWNER_TYPE=$(gh api "/users/${OWNER}" --jq '.type')
+          if [ "$OWNER_TYPE" = "Organization" ]; then
+            API_PREFIX="/orgs/${OWNER}"
+          else
+            API_PREFIX="/users/${OWNER}"
+          fi
+
+          find_version() {
+            gh api --paginate "${API_PREFIX}/packages/container/${PACKAGE_NAME}/versions?per_page=100" \
+              --jq ".[] | select(.metadata.container.tags | index(\"${TAG_TO_DELETE}\")) | {id: .id, tags: .metadata.container.tags}" \
+              | head -n 1
+          }
+
+          VERSION_INFO=$(find_version)
+          if [ -z "$VERSION_INFO" ]; then
+            echo "❌ 未找到标签: ${TAG_TO_DELETE}"
+            exit 1
+          fi
+
+          ORIG_VERSION_ID=$(echo "$VERSION_INFO" | jq -r '.id')
+          TAG_COUNT=$(echo "$VERSION_INFO" | jq '.tags | length')
+
+          # 如果该 digest 上还有其他标签（或正在执行 rename），不动原镜像：
+          # 把待删标签覆盖到一个临时空占位镜像上解绑，再删除这个占位版本
+          if [ "$TAG_COUNT" -gt 1 ] || [ "$ACTION" = "rename" ]; then
+            echo "🔄 正在将 ${TAG_TO_DELETE} 从原镜像解绑（不影响其他标签和原 digest）..."
+            printf 'FROM scratch\nLABEL org.opencontainers.image.title="unlink-%s"\n' "$(date -u +%s%N)" \
+              | docker build -t "${IMAGE_NAME}:${TAG_TO_DELETE}" -
+            docker push "${IMAGE_NAME}:${TAG_TO_DELETE}"
+
+            PLACEHOLDER_ID=""
+            for i in 1 2 3 4 5; do
+              sleep 2
+              NEW_INFO=$(find_version)
+              CANDIDATE_ID=$(echo "$NEW_INFO" | jq -r '.id // empty')
+              CANDIDATE_COUNT=$(echo "$NEW_INFO" | jq -r '.tags | length // 0')
+              if [ -n "$CANDIDATE_ID" ] && [ "$CANDIDATE_ID" != "$ORIG_VERSION_ID" ] && [ "$CANDIDATE_COUNT" -eq 1 ]; then
+                PLACEHOLDER_ID="$CANDIDATE_ID"
+                break
+              fi
+            done
+
+            if [ -z "$PLACEHOLDER_ID" ]; then
+              echo "⚠️ 占位版本尚未在 GHCR API 中同步完成，已跳过删除以保护原镜像，请稍后重试。"
+              exit 1
+            fi
+
+            gh api --method DELETE "${API_PREFIX}/packages/container/${PACKAGE_NAME}/versions/${PLACEHOLDER_ID}"
+            echo "✅ 已无损清除标签 ${TAG_TO_DELETE}（原镜像及共用标签均未改动）"
+          else
+            gh api --method DELETE "${API_PREFIX}/packages/container/${PACKAGE_NAME}/versions/${ORIG_VERSION_ID}"
+            echo "✅ 已清除独占标签 ${TAG_TO_DELETE}（版本 ${ORIG_VERSION_ID}）"
+          fi
