@@ -72,6 +72,7 @@ class UpstreamConfig(BaseModel):
     name: str
     base_url: str
     api_keys: List[str]
+    allowed_tokens: Optional[List[str]] = None
     backend_mode: Optional[Literal["generic", "gemini"]] = None
     gemini_include_thoughts: Optional[bool] = None
     anthropic_model_map: Optional[Dict[str, str]] = None
@@ -117,6 +118,13 @@ class UpstreamConfig(BaseModel):
     @classmethod
     def validate_upstream_api_keys(cls, value: List[str]) -> List[str]:
         return _normalize_non_empty_list(value, "api_keys")
+
+    @field_validator("allowed_tokens")
+    @classmethod
+    def validate_upstream_allowed_tokens(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
+        return _normalize_non_empty_list(value, "allowed_tokens")
 
     @field_validator("backend_mode", mode="before")
     @classmethod
@@ -382,6 +390,11 @@ class Settings(BaseSettings):
     def _resolve_upstream_defaults(self, upstream: UpstreamConfig) -> UpstreamConfig:
         return upstream.model_copy(
             update={
+                "allowed_tokens": (
+                    list(upstream.allowed_tokens)
+                    if upstream.allowed_tokens is not None
+                    else list(self.ALLOWED_TOKENS)
+                ),
                 "backend_mode": upstream.backend_mode if upstream.backend_mode is not None else self.BACKEND_MODE,
                 "gemini_include_thoughts": (
                     upstream.gemini_include_thoughts

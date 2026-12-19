@@ -77,6 +77,7 @@ async def lifespan(app: FastAPI):
         logger.info(
             f"  - upstream='{u.name}', base_url={u.base_url}, keys={len(u.api_keys)} "
             f"(order: {[mask_key(k) for k in u.api_keys]}), "
+            f"allowed_tokens={len(_effective_upstream_tokens(u))}, "
             f"backend_mode={u.backend_mode or 'auto'}, "
             f"sse_heartbeat_interval={u.sse_heartbeat_interval:g}s, "
             f"stream_pre_response_wait={u.stream_pre_response_wait:g}s, "
@@ -130,6 +131,35 @@ async def openai_http_exception_handler(request: Request, exc: HTTPException):
 
 
 # ===== 授权验证 =====
+def _token_matches(candidate: str, allowed_tokens: list[str]) -> bool:
+    return any(secrets.compare_digest(candidate, allowed) for allowed in allowed_tokens)
+
+
+def _effective_upstream_tokens(upstream: UpstreamRuntime) -> list[str]:
+    if not router.multi_mode:
+        return ALLOWED_TOKENS
+    return upstream.allowed_tokens if upstream.allowed_tokens is not None else ALLOWED_TOKENS
+
+
+def _all_allowed_tokens() -> list[str]:
+    if not router.multi_mode:
+        return list(ALLOWED_TOKENS)
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for u in router.ordered:
+        for t in _effective_upstream_tokens(u):
+            if t not in seen:
+                seen.add(t)
+                tokens.append(t)
+    return tokens
+
+
+def _require_upstream_access(candidate: str, upstream: UpstreamRuntime) -> None:
+    if not _token_matches(candidate, _effective_upstream_tokens(upstream)):
+        logger.error(f"Token not allowed for upstream '{upstream.name}'")
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+
 async def verify_authorization(authorization: str | None = Header(default=None)) -> str:
     if not authorization:
         logger.error("Missing Authorization header")
@@ -139,7 +169,7 @@ async def verify_authorization(authorization: str | None = Header(default=None))
     if not sep or scheme.lower() != "bearer" or not candidate:
         logger.error("Invalid Authorization header format")
         raise HTTPException(status_code=401, detail="Invalid Authorization header format")
-    if not any(secrets.compare_digest(candidate, allowed) for allowed in ALLOWED_TOKENS):
+    if not _token_matches(candidate, _all_allowed_tokens()):
         logger.error("Invalid token")
         raise HTTPException(status_code=401, detail="Invalid token")
     return candidate
@@ -162,7 +192,7 @@ async def verify_anthropic_authorization(
         logger.error("Missing x-api-key or Authorization header")
         raise HTTPException(status_code=401, detail="Missing x-api-key or Authorization header")
 
-    if not any(secrets.compare_digest(candidate, allowed) for allowed in ALLOWED_TOKENS):
+    if not _token_matches(candidate, _all_allowed_tokens()):
         logger.error("Invalid Anthropic API token")
         raise HTTPException(status_code=401, detail="Invalid token")
     return candidate
@@ -237,7 +267,7 @@ async def list_models(
     request: Request,
     upstream: str | None = Query(default=None),
     refresh: bool = Query(default=False),
-    _: str = Depends(verify_authorization),
+    token: str = Depends(verify_authorization),
 ):
     if not router.multi_mode:
         return await _run_with_disconnect_cancel(
@@ -254,6 +284,7 @@ async def list_models(
                     f"Available channels: {', '.join(router.channel_names)}."
                 ),
             )
+        _require_upstream_access(token, target)
         result = await _run_with_disconnect_cancel(
             request, target.get_models(force_refresh=refresh)
         )
@@ -261,13 +292,20 @@ async def list_models(
             return result
         return {"object": "list", "data": _prefix_models_data(target.name, result)}
 
+    authorized_upstreams = [
+        u for u in router.ordered
+        if _token_matches(token, _effective_upstream_tokens(u))
+    ]
+    if not authorized_upstreams:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
     async def fetch_all_models():
-        tasks = [u.get_models(force_refresh=refresh) for u in router.ordered]
+        tasks = [u.get_models(force_refresh=refresh) for u in authorized_upstreams]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         combined: list[dict] = []
         last_error: Exception | None = None
         succeeded = 0
-        for u, res in zip(router.ordered, results):
+        for u, res in zip(authorized_upstreams, results):
             if isinstance(res, Exception):
                 last_error = res
                 logger.warning(f"[upstream={u.name}] Failed to fetch /models: {res}")
@@ -285,7 +323,7 @@ async def list_models(
 
 # ===== Chat Completions（透传模式） =====
 @app.post("/v1/chat/completions")
-async def chat_completion(request: Request, _: str = Depends(verify_authorization)):
+async def chat_completion(request: Request, token: str = Depends(verify_authorization)):
     body = await parse_json_object_body(request)
     raw_stream = body.get("stream", False)
     if raw_stream is None:
@@ -296,6 +334,7 @@ async def chat_completion(request: Request, _: str = Depends(verify_authorizatio
         raise HTTPException(status_code=400, detail="'stream' must be a boolean.")
 
     upstream, stripped_model = router.resolve(body.get("model"))
+    _require_upstream_access(token, upstream)
     body["model"] = stripped_model
 
     is_gemini = upstream.detect_backend_mode(body) == "gemini"
@@ -318,7 +357,7 @@ async def chat_completion(request: Request, _: str = Depends(verify_authorizatio
 @app.post("/v1/messages")
 async def anthropic_messages(
     request: Request,
-    _: str = Depends(verify_anthropic_authorization),
+    token: str = Depends(verify_anthropic_authorization),
 ):
     body = await parse_json_object_body(request)
     if not isinstance(body.get("messages"), list) or not body["messages"]:
@@ -334,6 +373,7 @@ async def anthropic_messages(
 
     raw_requested_model = str(body.get("model") or "").strip()
     upstream, stripped_model = router.resolve(raw_requested_model)
+    _require_upstream_access(token, upstream)
 
     routed_body = dict(body)
     routed_body["model"] = stripped_model
@@ -377,9 +417,10 @@ async def anthropic_count_tokens(
 
 # ===== Embeddings（透传模式） =====
 @app.post("/v1/embeddings")
-async def embedding(request: Request, _: str = Depends(verify_authorization)):
+async def embedding(request: Request, token: str = Depends(verify_authorization)):
     body = await parse_json_object_body(request)
     upstream, stripped_model = router.resolve(body.get("model"))
+    _require_upstream_access(token, upstream)
     body["model"] = stripped_model
     return await _run_with_disconnect_cancel(
         request, upstream.call_with_retry("/embeddings", body)
@@ -388,9 +429,14 @@ async def embedding(request: Request, _: str = Depends(verify_authorization)):
 
 # ===== 健康检查 =====
 @app.get("/health")
-async def health_check(_: str = Depends(verify_authorization)):
+async def health_check(token: str = Depends(verify_authorization)):
     logger.debug("Health check endpoint called")
-    return {"status": "healthy", "upstreams": router.channel_names}
+    visible_upstreams = [
+        u.name
+        for u in router.ordered
+        if _token_matches(token, _effective_upstream_tokens(u))
+    ]
+    return {"status": "healthy", "upstreams": visible_upstreams}
 
 
 # ===== 启动入口 =====

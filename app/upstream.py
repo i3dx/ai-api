@@ -440,6 +440,7 @@ class UpstreamRuntime:
         self.name = cfg.name
         self.base_url = cfg.base_url.rstrip("/")
         self.api_keys = shuffle_api_keys(cfg.api_keys)
+        self.allowed_tokens = list(cfg.allowed_tokens) if cfg.allowed_tokens is not None else None
         self.backend_mode = cfg.backend_mode
         self.gemini_include_thoughts = bool(cfg.gemini_include_thoughts)
         self.anthropic_model_map = dict(cfg.anthropic_model_map or {})

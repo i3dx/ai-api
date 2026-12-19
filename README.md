@@ -19,7 +19,7 @@
 
 ## 当前特性
 
-- 多上游独立配置与 `<渠道>/<模型>` 前缀路由（每个上游拥有独立的 `base_url`、`api_keys`、限频/冷却/重试/超时与兼容模式，状态完全隔离且**严格禁止跨上游故障转移**；下游共用同一个 API 入口与 `ALLOWED_TOKENS`）
+- 多上游独立配置与 `<渠道>/<模型>` 前缀路由（每个上游拥有独立的 `base_url`、`api_keys`、限频/冷却/重试/超时与兼容模式，状态完全隔离且**严格禁止跨上游故障转移**；各上游可选配置独立的 `allowed_tokens`，省略则自动继承 `.env` 的 `ALLOWED_TOKENS`）
 - 多 API Key 轮询（服务启动从环境变量首次读取 `API_KEYS` 后随机打乱一次顺序，避免容器多次重启总是优先消耗前部 Key；默认按 Key 统一轮询，可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立轮询）
 - 全局限频控制，避免请求过于密集
 - 单 Key 限频与冷却控制，默认按整个 Key（账号）合并统计以防止多模型并发打爆同一账号配额；也可通过 `RATE_LIMIT_PER_MODEL=true` 切换为按 `(Key, Model)` 独立统计（适配按模型分摊配额的供应商）
@@ -67,7 +67,7 @@
 
 在 `.env` 中设置 `UPSTREAMS_FILE="upstreams.json"`（可复制 [`upstreams.example.json`](upstreams.example.json) 修改）或直接传入 `UPSTREAMS` JSON 数组，即可启用多上游模式；未配置时自动兼容原有的单上游 `BASE_URL` + `API_KEYS` 模式。
 
-- **独立配置与状态隔离**：每个上游单独配置 `name`、`base_url`、`api_keys`，其余所有限频、冷却、重试、超时、心跳、`backend_mode`、`gemini_include_thoughts`、`anthropic_model_map` 均可按上游单独覆盖（省略则继承 `.env` 全局默认值）；各上游的 Key 轮询游标、节流锁与冷却表完全独立。
+- **独立配置与状态隔离**：每个上游单独配置 `name`、`base_url`、`api_keys`，其余所有 `allowed_tokens`、限频、冷却、重试、超时、心跳、`backend_mode`、`gemini_include_thoughts`、`anthropic_model_map` 均可按上游单独覆盖（省略则继承 `.env` 全局默认值；若设置了 `allowed_tokens`，则该上游仅接受其自身的 Token 列表）；各上游的 Key 轮询游标、节流锁与冷却表完全独立。
 - **`<渠道>/<模型>` 前缀路由**：多上游模式下，下游请求统一发往同一个代理地址，并在 `model` 字段中指定前缀（例如 `openai/gpt-4o`、`gemini/gemini-2.5-pro`）。代理剥离前缀后将真实模型名转发给对应上游；缺失前缀或渠道名不存在时直接返回 `400` 错误。
 - **禁止跨上游故障转移**：请求一旦命中某个渠道，只在该渠道自身的 `api_keys` 内轮询与重试；若该渠道全部 Key 受限或上游报错，直接将错误返回给下游，**绝不会回退到其他上游**。
 - **模型列表聚合与缓存**：`GET /v1/models` 会汇总所有上游的模型并自动加上 `<渠道>/` 前缀（也支持 `GET /v1/models?upstream=<渠道名>` 单独查询）；每个上游的模型列表默认在内存中缓存 1 天（`MODELS_CACHE_TTL_SECONDS=86400.0`，支持单上游 `models_cache_ttl_seconds` 覆盖），并发请求自动合并且不缓存错误响应，过期刷新失败时自动兜底返回旧缓存，必要时可通过 `?refresh=true` 强制刷新。
