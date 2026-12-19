@@ -25,7 +25,7 @@ def detect_backend_mode(body: dict, backend_mode: str | None = None) -> str:
         return backend_mode
 
     model = str(body.get("model") or "").strip().lower()
-    if model.startswith("gemini"):
+    if model.startswith("gemini") or model.startswith("models/gemini"):
         return "gemini"
 
     return "generic"
@@ -224,7 +224,7 @@ def normalize_and_cache_gemini_response(response_data: dict) -> None:
         if not isinstance(message, dict):
             continue
 
-        if message.get("content") or message.get("reasoning_content"):
+        if message.get("content") or message.get("reasoning_content") or message.get("reasoning"):
             saw_content = True
 
         tool_calls = message.get("tool_calls") or []
@@ -308,10 +308,14 @@ def process_stream_line_for_gemini(
         if not isinstance(choice, dict):
             continue
         raw_choice_idx = choice.get("index")
-        choice_idx = raw_choice_idx if isinstance(raw_choice_idx, int) else 0
+        choice_idx = (
+            raw_choice_idx
+            if isinstance(raw_choice_idx, int) and not isinstance(raw_choice_idx, bool)
+            else 0
+        )
         delta = choice.get("delta")
         if isinstance(delta, dict):
-            if delta.get("content") or delta.get("reasoning_content"):
+            if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
                 stream_state["saw_content"] = True
 
             tool_calls = delta.get("tool_calls")
@@ -323,7 +327,7 @@ def process_stream_line_for_gemini(
                     tc_id = tc.get("id") if isinstance(tc.get("id"), str) and tc["id"] else None
                     raw_tc_idx = tc.get("index")
 
-                    if isinstance(raw_tc_idx, int):
+                    if isinstance(raw_tc_idx, int) and not isinstance(raw_tc_idx, bool):
                         tc_idx = raw_tc_idx
                         next_idx_map[choice_idx] = max(next_idx_map.get(choice_idx, 0), tc_idx + 1)
                         if tc_id:

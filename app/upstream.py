@@ -149,7 +149,10 @@ def build_openai_error_payload(status_code: int, detail) -> dict:
             code = err_obj["code"]
 
     if not message:
-        message = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
+        if isinstance(detail, str):
+            message = detail if detail.strip() else f"HTTP {status_code} error"
+        else:
+            message = json.dumps(detail, ensure_ascii=False)
 
     return {
         "error": {
@@ -200,7 +203,7 @@ def classify_429(response_text: str) -> str:
       'tpm'               - 每分钟 Token 用量超限（跨项目 key 可能有效，短冷却 + 有限次换 key）
       'rpd'               - 每日请求数超限（换 key 有效，长冷却）
       'rpm'               - 每分钟/每秒请求频率超限或通用资源限流（换 key 有效，短冷却）
-      'unknown'           - 无法判断，不继续轮询，直接将结果返回下游
+      'unknown'           - 无法细分，按短冷却与 RPM 切换上限保守处理
     """
     text_lower = response_text.lower()
 
@@ -295,8 +298,22 @@ def classify_429(response_text: str) -> str:
     return "unknown"
 
 
+def _get_header_ci(headers, name: str) -> str | None:
+    if not headers:
+        return None
+    val = headers.get(name)
+    if val is not None:
+        return str(val)
+    if isinstance(headers, dict):
+        target = name.lower()
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == target and v is not None:
+                return str(v)
+    return None
+
+
 def parse_retry_after_seconds(headers) -> float | None:
-    raw = headers.get("retry-after") if headers else None
+    raw = _get_header_ci(headers, "retry-after")
     if not raw:
         return None
     val = str(raw).strip()
@@ -590,6 +607,7 @@ class UpstreamRuntime:
         for m in expired:
             self.scope_5xx_cooldown_until.pop(m, None)
             self.scope_5xx_streak.pop(m, None)
+            self.scope_5xx_half_open_status.pop(m, None)
         while len(self.scope_5xx_cooldown_until) > MAX_MODEL_SCOPES:
             oldest = min(
                 self.scope_5xx_cooldown_until,
@@ -598,6 +616,7 @@ class UpstreamRuntime:
             self.scope_5xx_cooldown_until.pop(oldest, None)
             self.scope_5xx_streak.pop(oldest, None)
             self.scope_5xx_breaker_streak.pop(oldest, None)
+            self.scope_5xx_half_open_status.pop(oldest, None)
 
     def _record_scope_5xx_failure(
         self,
@@ -727,6 +746,20 @@ class UpstreamRuntime:
                 self.key_rpm_cooldown_until.pop(oldest_scope, None)
                 self.key_cooldown_kinds.pop(oldest_scope, None)
                 self.key_consecutive_429.pop(oldest_scope, None)
+
+        if len(self.key_consecutive_429) > max_entries:
+            inactive_scopes = [
+                s
+                for s in self.key_consecutive_429
+                if self.key_rpm_cooldown_until.get(s, 0.0) <= now
+            ]
+            for s in inactive_scopes:
+                self.key_consecutive_429.pop(s, None)
+                if len(self.key_consecutive_429) <= max_entries:
+                    break
+            while len(self.key_consecutive_429) > max_entries:
+                oldest_streak_scope = next(iter(self.key_consecutive_429))
+                self.key_consecutive_429.pop(oldest_streak_scope, None)
 
         streak_info = f", streak={streak}" if streak > 1 else ""
         logger.info(
@@ -1054,7 +1087,7 @@ class UpstreamRuntime:
 
         if status_code == 429:
             kind = classify_429(response_text)
-            retry_after_header = headers.get("retry-after") if headers else None
+            retry_after_header = _get_header_ci(headers, "retry-after")
             parsed_retry_after = parse_retry_after_seconds(headers)
             snippet = sanitize_log_snippet(response_text)
 
@@ -1156,7 +1189,7 @@ class UpstreamRuntime:
             raise session.last_error
 
         if is_server_error_status(status_code):
-            retry_after_header = headers.get("retry-after") if headers else None
+            retry_after_header = _get_header_ci(headers, "retry-after")
             parsed_retry_after = parse_retry_after_seconds(headers)
             applied_cooldown = self.mark_key_cooldown(
                 api_key,
@@ -1220,9 +1253,9 @@ class UpstreamRuntime:
 
         logger.error(
             f"{prefix}Non-recoverable HTTP {status_code} ({scope_label}) with key {mask_key(api_key)}: "
-            f"{response_text[:200]}"
+            f"{sanitize_log_snippet(response_text)}"
         )
-        retry_after_header = headers.get("retry-after") if headers else None
+        retry_after_header = _get_header_ci(headers, "retry-after")
         should_retry = False if 400 <= status_code < 500 and status_code != 408 else None
         raise HTTPException(
             status_code=status_code,
@@ -1402,7 +1435,7 @@ class UpstreamRuntime:
                     f"[upstream={self.name}] Cached /models list "
                     f"({len(cached_copy['data'])} models, ttl={effective_ttl:g}s)"
                 )
-                return copy.deepcopy(cached_copy)
+                return payload
 
             if not force_refresh and self._models_cache_payload is not None:
                 retry_backoff = min(
@@ -1443,12 +1476,22 @@ class UpstreamRuntime:
                         session.tried_keys.add(api_key)
                         continue
 
+                    if session.attempts == 0:
+                        self._check_pre_request_cooldown(is_stream=False, model=model, session=session)
+                    else:
+                        breaker_entry = self.scope_5xx_cooldown_until.get(self._normalize_scope_model(model))
+                        if (
+                            breaker_entry is not None
+                            and time.monotonic() < breaker_entry[0]
+                            and session.last_error is not None
+                        ):
+                            raise session.last_error
+
                     session.attempts += 1
                     url = f"{self.base_url}{path}"
-                    headers = {
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    }
+                    headers = {"Authorization": f"Bearer {api_key}"}
+                    if method.upper() != "GET":
+                        headers["Content-Type"] = "application/json"
                     req_timeout = self.build_timeout()
                     if method.upper() == "GET":
                         response = await client.get(url, headers=headers, timeout=req_timeout)
@@ -1456,10 +1499,8 @@ class UpstreamRuntime:
                         response = await client.post(url, json=body, headers=headers, timeout=req_timeout)
 
                     if response.status_code == 200:
-                        self._record_success(api_key, model=model)
-                        logger.info(f"Request successful with key {mask_key(api_key)} ({scope_label})")
                         try:
-                            return response.json()
+                            data = response.json()
                         except ValueError as exc:
                             logger.error(
                                 f"Upstream returned invalid JSON ({scope_label}) with key {mask_key(api_key)}: {exc}"
@@ -1468,6 +1509,9 @@ class UpstreamRuntime:
                                 status_code=502,
                                 detail="Invalid JSON response received from upstream.",
                             )
+                        self._record_success(api_key, model=model)
+                        logger.info(f"Request successful with key {mask_key(api_key)} ({scope_label})")
+                        return data
 
                     self._handle_upstream_error_response(
                         response.status_code,
@@ -1567,6 +1611,17 @@ class UpstreamRuntime:
                         )
                         session.tried_keys.add(api_key)
                         continue
+
+                    if session.attempts == 0:
+                        self._check_pre_request_cooldown(is_stream=True, model=model, session=session)
+                    else:
+                        breaker_entry = self.scope_5xx_cooldown_until.get(self._normalize_scope_model(model))
+                        if (
+                            breaker_entry is not None
+                            and time.monotonic() < breaker_entry[0]
+                            and session.last_error is not None
+                        ):
+                            raise session.last_error
 
                     session.attempts += 1
                     url = f"{self.base_url}{path}"
@@ -1775,6 +1830,13 @@ class UpstreamRuntime:
                                     continue
 
                                 event_lines.append(line)
+                                if stream_state.get("saw_done"):
+                                    payload_text = "\n".join(event_lines) + "\n\n"
+                                    event_lines.clear()
+                                    has_emitted_data = True
+                                    await queue.put(("chunk", payload_text))
+                                    done_enqueued = True
+                                    break
                             elif event_lines:
                                 is_data_event = any(not item.startswith(":") for item in event_lines)
                                 payload_text = "\n".join(event_lines) + "\n\n"
@@ -1861,6 +1923,7 @@ class UpstreamRuntime:
                                     HTTPException(
                                         status_code=504,
                                         detail=f"Upstream streaming request timed out: {timeout_detail}",
+                                        headers=self._build_error_headers(attempts=retry_session.attempts),
                                     ),
                                 )
                             )
@@ -2271,12 +2334,14 @@ class UpstreamRouter:
         self,
         upstreams: list[UpstreamRuntime],
         multi_mode: bool,
+        global_anthropic_model_map: dict[str, str] | None = None,
     ):
         if not upstreams:
             raise RuntimeError("At least one upstream runtime is required")
         self.ordered = list(upstreams)
         self.by_name = {u.name.lower(): u for u in upstreams}
         self.multi_mode = multi_mode
+        self.global_anthropic_model_map: dict[str, str] = dict(global_anthropic_model_map or {})
 
     @property
     def channel_names(self) -> list[str]:
@@ -2285,7 +2350,12 @@ class UpstreamRouter:
     def get_by_name(self, name: str) -> UpstreamRuntime | None:
         return self.by_name.get(name.strip().lower())
 
-    def resolve(self, raw_model: str | None) -> tuple[UpstreamRuntime, str]:
+    def resolve(
+        self,
+        raw_model: str | None,
+        *,
+        allowed_channels: list[str] | None = None,
+    ) -> tuple[UpstreamRuntime, str]:
         cleaned = str(raw_model or "").strip()
 
         if not self.multi_mode:
@@ -2296,7 +2366,8 @@ class UpstreamRouter:
                     return single, rest.strip()
             return single, cleaned
 
-        channels_hint = ", ".join(self.channel_names)
+        visible_channels = allowed_channels if allowed_channels is not None else self.channel_names
+        channels_hint = ", ".join(visible_channels)
         if not cleaned or "/" not in cleaned:
             raise HTTPException(
                 status_code=400,
@@ -2319,6 +2390,8 @@ class UpstreamRouter:
                     f"Available channels: {channels_hint}."
                 ),
             )
+        if allowed_channels is not None and upstream.name not in allowed_channels:
+            return upstream, stripped_model
         if not stripped_model:
             raise HTTPException(
                 status_code=400,

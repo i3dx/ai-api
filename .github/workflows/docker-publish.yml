@@ -50,6 +50,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: 秒级追加新标签
+        env:
+          VERSION: ${{ github.event.inputs.version }}
         run: |
+          set -euo pipefail
           IMAGE_NAME=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          docker buildx imagetools create -t ${IMAGE_NAME}:${{ github.event.inputs.version }} ${IMAGE_NAME}:latest
+          docker buildx imagetools create -t "${IMAGE_NAME}:${VERSION}" "${IMAGE_NAME}:latest"

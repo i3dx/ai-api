@@ -3,9 +3,10 @@ import math
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -53,8 +54,9 @@ def _validate_base_url(value: str) -> str:
     cleaned = value.strip().rstrip("/")
     if not cleaned:
         raise ValueError("BASE_URL must not be empty")
-    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
-        raise ValueError("BASE_URL must start with http:// or https://")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("BASE_URL must be a valid http:// or https:// URL")
     return cleaned
 
 
@@ -129,8 +131,9 @@ class UpstreamConfig(BaseModel):
     @field_validator("backend_mode", mode="before")
     @classmethod
     def normalize_backend_mode(cls, value):
-        if isinstance(value, str) and not value.strip():
-            return None
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
         return value
 
     @field_validator("anthropic_model_map", mode="before")
@@ -200,7 +203,8 @@ class UpstreamConfig(BaseModel):
 
 
 class Settings(BaseSettings):
-    ALLOWED_TOKENS: List[str]
+    ALLOWED_TOKENS: Optional[List[str]] = None
+    _multi_upstream: bool = PrivateAttr(default=False)
 
     # 多上游配置（优先于单上游配置；二选一：UPSTREAMS_FILE 或 UPSTREAMS）
     UPSTREAMS_FILE: Optional[str] = None
@@ -248,8 +252,17 @@ class Settings(BaseSettings):
 
     @field_validator("ALLOWED_TOKENS")
     @classmethod
-    def validate_allowed_tokens(cls, value: List[str]) -> List[str]:
+    def validate_allowed_tokens(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
         return _normalize_non_empty_list(value, "ALLOWED_TOKENS")
+
+    @field_validator("UPSTREAMS", mode="before")
+    @classmethod
+    def normalize_empty_upstreams(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("BASE_URL", mode="before")
     @classmethod
@@ -275,8 +288,9 @@ class Settings(BaseSettings):
     @field_validator("BACKEND_MODE", mode="before")
     @classmethod
     def normalize_empty_backend_mode(cls, value):
-        if isinstance(value, str) and not value.strip():
-            return None
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
         return value
 
     @field_validator("ANTHROPIC_MODEL_MAP", mode="before")
@@ -339,10 +353,13 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def load_and_validate_upstreams(self) -> "Settings":
         raw_upstreams: list[UpstreamConfig] = []
+        configured_multi = False
 
-        if self.UPSTREAMS:
+        if self.UPSTREAMS is not None:
+            configured_multi = True
             raw_upstreams = list(self.UPSTREAMS)
         elif self.UPSTREAMS_FILE:
+            configured_multi = True
             file_path = Path(self.UPSTREAMS_FILE)
             if not file_path.is_file():
                 raise ValueError(f"UPSTREAMS_FILE not found: {self.UPSTREAMS_FILE}")
@@ -360,17 +377,42 @@ class Settings(BaseSettings):
 
             raw_upstreams = [UpstreamConfig.model_validate(item) for item in items]
 
-        if raw_upstreams:
+        if configured_multi:
+            if not raw_upstreams:
+                raise ValueError("UPSTREAMS / UPSTREAMS_FILE must define at least one upstream")
             seen_names: set[str] = set()
-            resolved: list[UpstreamConfig] = []
             for item in raw_upstreams:
                 key = item.name.lower()
                 if key in seen_names:
                     raise ValueError(f"Duplicate upstream channel name: '{item.name}'")
                 seen_names.add(key)
-                resolved.append(self._resolve_upstream_defaults(item))
+            if any(item.allowed_tokens is None for item in raw_upstreams) and not self.ALLOWED_TOKENS:
+                raise ValueError("ALLOWED_TOKENS is required when any upstream omits allowed_tokens")
+            if self.ALLOWED_TOKENS is None:
+                self.ALLOWED_TOKENS = []
+            if self.ANTHROPIC_MODEL_MAP:
+                for map_key, target in self.ANTHROPIC_MODEL_MAP.items():
+                    ch_raw, sep, model_raw = target.partition("/")
+                    if (
+                        not sep
+                        or ch_raw.strip().lower() not in seen_names
+                        or not model_raw.strip()
+                    ):
+                        raise ValueError(
+                            f"Invalid global ANTHROPIC_MODEL_MAP target '{target}' for key '{map_key}'. "
+                            f"In multi-upstream mode, global ANTHROPIC_MODEL_MAP targets must use "
+                            f"'<channel>/<model>' format referencing a configured upstream channel "
+                            f"(or configure per-upstream anthropic_model_map in UPSTREAMS_FILE)."
+                        )
+            resolved = [
+                self._resolve_upstream_defaults(item, inherit_anthropic_model_map=False)
+                for item in raw_upstreams
+            ]
             self.UPSTREAMS = resolved
+            self._multi_upstream = True
         else:
+            if not self.ALLOWED_TOKENS:
+                raise ValueError("ALLOWED_TOKENS is required")
             if not self.BASE_URL:
                 raise ValueError("BASE_URL is required when UPSTREAMS / UPSTREAMS_FILE is not configured")
             if not self.API_KEYS:
@@ -384,16 +426,22 @@ class Settings(BaseSettings):
                     )
                 )
             ]
+            self._multi_upstream = False
 
         return self
 
-    def _resolve_upstream_defaults(self, upstream: UpstreamConfig) -> UpstreamConfig:
+    def _resolve_upstream_defaults(
+        self,
+        upstream: UpstreamConfig,
+        *,
+        inherit_anthropic_model_map: bool = True,
+    ) -> UpstreamConfig:
         return upstream.model_copy(
             update={
                 "allowed_tokens": (
                     list(upstream.allowed_tokens)
                     if upstream.allowed_tokens is not None
-                    else list(self.ALLOWED_TOKENS)
+                    else list(self.ALLOWED_TOKENS or [])
                 ),
                 "backend_mode": upstream.backend_mode if upstream.backend_mode is not None else self.BACKEND_MODE,
                 "gemini_include_thoughts": (
@@ -404,7 +452,7 @@ class Settings(BaseSettings):
                 "anthropic_model_map": (
                     dict(upstream.anthropic_model_map)
                     if upstream.anthropic_model_map is not None
-                    else dict(self.ANTHROPIC_MODEL_MAP)
+                    else (dict(self.ANTHROPIC_MODEL_MAP) if inherit_anthropic_model_map else {})
                 ),
                 "global_throttle_interval": (
                     upstream.global_throttle_interval
@@ -486,10 +534,7 @@ class Settings(BaseSettings):
 
     @property
     def is_multi_upstream(self) -> bool:
-        return bool(self.UPSTREAMS_FILE) or (
-            self.UPSTREAMS is not None
-            and (len(self.UPSTREAMS) > 1 or self.UPSTREAMS[0].name != "default")
-        )
+        return self._multi_upstream
 
 
 # 优先从环境变量获取,如果没有则从.env文件获取

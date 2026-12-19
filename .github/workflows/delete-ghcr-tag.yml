@@ -34,12 +34,20 @@ jobs:
           TAG: ${{ inputs.tag }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
+          set -euo pipefail
           OWNER_LOWER="${OWNER,,}"
           PACKAGE="${REPO_NAME,,}"
           IMAGE="ghcr.io/${OWNER_LOWER}/${PACKAGE}:${TAG}"
 
+          OWNER_TYPE=$(gh api "/users/${OWNER}" --jq '.type')
+          if [ "$OWNER_TYPE" = "Organization" ]; then
+            API_BASE="/orgs/${OWNER}/packages/container/${PACKAGE}/versions"
+          else
+            API_BASE="/users/${OWNER}/packages/container/${PACKAGE}/versions"
+          fi
+
           # 1. 拉取该包的所有版本列表保存到本地，避免重复请求 API
-          gh api --paginate "/users/${OWNER}/packages/container/${PACKAGE}/versions" | jq -s 'add' > all_versions.json
+          gh api --paginate "${API_BASE}?per_page=100" | jq -s 'add // []' > all_versions.json
 
           # 2. 找到主标签对应的版本信息
           MAIN_VERSION=$(jq -c --arg tag "$TAG" '.[] | select(.metadata.container.tags[]? == $tag)' all_versions.json)
@@ -88,7 +96,7 @@ jobs:
             echo "> ⚠️ **Dry Run 模式**：共找到 **${#IDS_TO_DELETE[@]}** 个关联项，未执行删除。核对无误后请取消勾选 \`dry_run\` 重新运行。" >> "$GITHUB_STEP_SUMMARY"
           else
             for VID in "${IDS_TO_DELETE[@]}"; do
-              gh api -X DELETE "/users/${OWNER}/packages/container/${PACKAGE}/versions/${VID}"
+              gh api -X DELETE "${API_BASE}/${VID}"
               echo "✅ 已删除 Version ID: ${VID}"
             done
             echo "> ✅ **已成功删除全部 ${#IDS_TO_DELETE[@]} 个关联项**" >> "$GITHUB_STEP_SUMMARY"

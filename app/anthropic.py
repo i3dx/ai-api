@@ -1,18 +1,33 @@
 from copy import deepcopy
+import fnmatch
 import json
 import math
+import re
 import secrets
 from typing import Any
 
 
-def resolve_anthropic_model(model: str, model_map: dict[str, str] | None = None) -> str:
-    """Resolve an Anthropic model name to an upstream model via optional model_map."""
+_ANTHROPIC_FAMILY_ALIASES = ("opus", "sonnet", "haiku")
+_ANTHROPIC_FAMILY_RE = {
+    name: re.compile(rf"(?<![a-z0-9]){name}(?![a-z0-9])")
+    for name in _ANTHROPIC_FAMILY_ALIASES
+}
+
+
+def match_anthropic_model(model: str, model_map: dict[str, str] | None = None) -> str | None:
+    """Match an Anthropic model name against model_map using 4-level priority:
+    1. Exact match (case-sensitive, then case-insensitive)
+    2. Glob pattern match ('*'/'?', sorted by literal specificity descending)
+    3. Claude family alias shorthand ('opus', 'sonnet', 'haiku' word boundary)
+    4. Catch-all '*'
+    """
     if not isinstance(model, str):
-        return ""
+        return None
     cleaned = model.strip()
     if not cleaned or not model_map:
-        return cleaned
+        return None
 
+    # 1. Exact match
     if cleaned in model_map:
         return model_map[cleaned]
 
@@ -21,10 +36,43 @@ def resolve_anthropic_model(model: str, model_map: dict[str, str] | None = None)
         if key.lower() == lowered:
             return target
 
+    # 2. Glob pattern match (excluding catch-all '*')
+    glob_matches: list[tuple[str, str]] = [
+        (key, target)
+        for key, target in model_map.items()
+        if key != "*"
+        and ("*" in key or "?" in key)
+        and fnmatch.fnmatchcase(lowered, key.lower())
+    ]
+    if glob_matches:
+        glob_matches.sort(
+            key=lambda item: (
+                -len(item[0].replace("*", "").replace("?", "")),
+                -len(item[0]),
+            )
+        )
+        return glob_matches[0][1]
+
+    # 3. Claude family alias shorthand
+    for key, target in model_map.items():
+        family_re = _ANTHROPIC_FAMILY_RE.get(key.lower())
+        if family_re is not None and family_re.search(lowered):
+            return target
+
+    # 4. Catch-all '*'
     if "*" in model_map:
         return model_map["*"]
 
-    return cleaned
+    return None
+
+
+def resolve_anthropic_model(model: str, model_map: dict[str, str] | None = None) -> str:
+    """Resolve an Anthropic model name to an upstream model via optional model_map."""
+    if not isinstance(model, str):
+        return ""
+    cleaned = model.strip()
+    matched = match_anthropic_model(cleaned, model_map)
+    return matched if matched is not None else cleaned
 
 
 def _default_anthropic_error_type(status_code: int) -> str:
@@ -82,7 +130,10 @@ def build_anthropic_error_payload(status_code: int, detail: Any) -> dict:
             error_type = raw_type
 
     if not message:
-        message = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
+        if isinstance(detail, str):
+            message = detail if detail.strip() else f"HTTP {status_code} error"
+        else:
+            message = json.dumps(detail, ensure_ascii=False)
 
     return {
         "type": "error",
@@ -241,9 +292,13 @@ def _convert_thinking_to_reasoning_effort(thinking: Any, output_config: Any = No
         return "medium"
     if t_type == "adaptive":
         if isinstance(output_config, dict):
-            effort = output_config.get("effort")
-            if isinstance(effort, str) and effort.strip().lower() in {"low", "medium", "high"}:
-                return effort.strip().lower()
+            raw_effort = output_config.get("effort")
+            if isinstance(raw_effort, str):
+                effort = raw_effort.strip().lower()
+                if effort in {"low", "medium", "high"}:
+                    return effort
+                if effort == "max":
+                    return "high"
         return "medium"
     return None
 
@@ -580,6 +635,8 @@ class AnthropicStreamConverter:
         self.active_block_index: int | None = None
         self.active_tool_openai_index: int | None = None
         self.tool_blocks: dict[int, dict[str, Any]] = {}
+        self.next_tc_index = 0
+        self.tc_id_to_index: dict[str, int] = {}
         self.saw_tool_use = False
         self.finish_reason: str | None = None
         self.usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
@@ -668,6 +725,22 @@ class AnthropicStreamConverter:
 
         choices = chunk.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
+            if isinstance(chunk.get("error"), dict):
+                err_code = chunk["error"].get("code")
+                err_status = (
+                    err_code
+                    if isinstance(err_code, int)
+                    and not isinstance(err_code, bool)
+                    and 400 <= err_code < 600
+                    else 502
+                )
+                self.finished = True
+                return [
+                    format_anthropic_sse(
+                        "error",
+                        build_anthropic_error_payload(err_status, chunk),
+                    )
+                ]
             return events
 
         choice = choices[0]
@@ -743,11 +816,26 @@ class AnthropicStreamConverter:
                     if not isinstance(tc, dict):
                         continue
                     raw_idx = tc.get("index")
-                    tc_idx = raw_idx if isinstance(raw_idx, int) else pos
                     func = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                     tc_id = tc.get("id") if isinstance(tc.get("id"), str) and tc["id"] else None
                     tc_name = func.get("name") if isinstance(func.get("name"), str) and func["name"] else None
                     tc_args = func.get("arguments")
+
+                    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                        tc_idx = raw_idx
+                        self.next_tc_index = max(self.next_tc_index, tc_idx + 1)
+                        if tc_id:
+                            self.tc_id_to_index[tc_id] = tc_idx
+                    elif tc_id and tc_id in self.tc_id_to_index:
+                        tc_idx = self.tc_id_to_index[tc_id]
+                    elif tc_id:
+                        tc_idx = self.next_tc_index
+                        self.next_tc_index += 1
+                        self.tc_id_to_index[tc_id] = tc_idx
+                    elif self.active_tool_openai_index is not None:
+                        tc_idx = self.active_tool_openai_index
+                    else:
+                        tc_idx = pos
 
                     if tc_idx not in self.tool_blocks:
                         self._close_active_block(events)
@@ -780,7 +868,10 @@ class AnthropicStreamConverter:
                             )
                         )
 
-                    target_block_idx = self.tool_blocks[tc_idx]["block_index"]
+                    target_entry = self.tool_blocks[tc_idx]
+                    if target_entry.get("closed"):
+                        continue
+                    target_block_idx = target_entry["block_index"]
                     if isinstance(tc_args, str) and tc_args:
                         events.append(
                             format_anthropic_sse(

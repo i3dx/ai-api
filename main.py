@@ -5,9 +5,11 @@ import secrets
 
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 import httpx
+from starlette.exceptions import HTTPException as StarletteHTTPException
 import uvicorn
 
 from app import config
@@ -15,6 +17,7 @@ from app.anthropic import (
     anthropic_to_openai_request,
     build_anthropic_error_payload,
     estimate_anthropic_input_tokens,
+    match_anthropic_model,
     openai_to_anthropic_response,
 )
 from app.gemini import normalize_and_cache_gemini_response
@@ -34,7 +37,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ===== 全局鉴权与连接池配置 =====
-ALLOWED_TOKENS = config.settings.ALLOWED_TOKENS
+ALLOWED_TOKENS: list[str] = list(config.settings.ALLOWED_TOKENS or [])
 UPSTREAM_LIMITS = httpx.Limits(
     max_connections=100,
     max_keepalive_connections=20,
@@ -63,7 +66,15 @@ def build_upstream_router(settings_obj: config.Settings) -> UpstreamRouter:
         UpstreamRuntime(cfg, get_http_client)
         for cfg in (settings_obj.UPSTREAMS or [])
     ]
-    return UpstreamRouter(runtimes, multi_mode=settings_obj.is_multi_upstream)
+    return UpstreamRouter(
+        runtimes,
+        multi_mode=settings_obj.is_multi_upstream,
+        global_anthropic_model_map=(
+            dict(settings_obj.ANTHROPIC_MODEL_MAP)
+            if settings_obj.is_multi_upstream
+            else {}
+        ),
+    )
 
 
 router = build_upstream_router(config.settings)
@@ -112,11 +123,12 @@ app.add_middleware(
 
 
 def _is_anthropic_request(request: Request) -> bool:
-    return request.url.path.startswith("/v1/messages")
+    path = request.url.path
+    return path == "/v1/messages" or path.startswith("/v1/messages/")
 
 
-@app.exception_handler(HTTPException)
-async def openai_http_exception_handler(request: Request, exc: HTTPException):
+@app.exception_handler(StarletteHTTPException)
+async def openai_http_exception_handler(request: Request, exc: StarletteHTTPException):
     if _is_anthropic_request(request):
         return JSONResponse(
             status_code=exc.status_code,
@@ -127,6 +139,20 @@ async def openai_http_exception_handler(request: Request, exc: HTTPException):
         status_code=exc.status_code,
         content=build_openai_error_payload(exc.status_code, exc.detail),
         headers=exc.headers,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(request: Request, exc: RequestValidationError):
+    detail = exc.errors()
+    if _is_anthropic_request(request):
+        return JSONResponse(
+            status_code=422,
+            content=build_anthropic_error_payload(422, detail),
+        )
+    return JSONResponse(
+        status_code=422,
+        content=build_openai_error_payload(422, detail),
     )
 
 
@@ -152,6 +178,17 @@ def _all_allowed_tokens() -> list[str]:
                 seen.add(t)
                 tokens.append(t)
     return tokens
+
+
+def _authorized_upstreams(token: str) -> list[UpstreamRuntime]:
+    return [
+        u for u in router.ordered
+        if _token_matches(token, _effective_upstream_tokens(u))
+    ]
+
+
+def _authorized_channel_names(token: str) -> list[str]:
+    return [u.name for u in _authorized_upstreams(token)]
 
 
 def _require_upstream_access(candidate: str, upstream: UpstreamRuntime) -> None:
@@ -281,7 +318,7 @@ async def list_models(
                 status_code=400,
                 detail=(
                     f"Unknown upstream channel '{upstream.strip()}'. "
-                    f"Available channels: {', '.join(router.channel_names)}."
+                    f"Available channels: {', '.join(_authorized_channel_names(token))}."
                 ),
             )
         _require_upstream_access(token, target)
@@ -292,16 +329,24 @@ async def list_models(
             return result
         return {"object": "list", "data": _prefix_models_data(target.name, result)}
 
-    authorized_upstreams = [
-        u for u in router.ordered
-        if _token_matches(token, _effective_upstream_tokens(u))
-    ]
+    authorized_upstreams = _authorized_upstreams(token)
     if not authorized_upstreams:
         raise HTTPException(status_code=401, detail="Invalid token")
 
     async def fetch_all_models():
-        tasks = [u.get_models(force_refresh=refresh) for u in authorized_upstreams]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        tasks = [
+            asyncio.create_task(u.get_models(force_refresh=refresh))
+            for u in authorized_upstreams
+        ]
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         combined: list[dict] = []
         last_error: Exception | None = None
         succeeded = 0
@@ -333,7 +378,10 @@ async def chat_completion(request: Request, token: str = Depends(verify_authoriz
     else:
         raise HTTPException(status_code=400, detail="'stream' must be a boolean.")
 
-    upstream, stripped_model = router.resolve(body.get("model"))
+    upstream, stripped_model = router.resolve(
+        body.get("model"),
+        allowed_channels=_authorized_channel_names(token) if router.multi_mode else None,
+    )
     _require_upstream_access(token, upstream)
     body["model"] = stripped_model
 
@@ -372,14 +420,59 @@ async def anthropic_messages(
         raise HTTPException(status_code=400, detail="'stream' must be a boolean.")
 
     raw_requested_model = str(body.get("model") or "").strip()
-    upstream, stripped_model = router.resolve(raw_requested_model)
-    _require_upstream_access(token, upstream)
+    skip_upstream_model_map = False
+    if not router.multi_mode:
+        upstream, stripped_model = router.resolve(raw_requested_model)
+        _require_upstream_access(token, upstream)
+    elif "/" in raw_requested_model:
+        upstream, stripped_model = router.resolve(
+            raw_requested_model,
+            allowed_channels=_authorized_channel_names(token),
+        )
+        _require_upstream_access(token, upstream)
+    else:
+        authorized = _authorized_upstreams(token)
+        authorized_names = [u.name for u in authorized]
+        resolved_upstream: UpstreamRuntime | None = None
+        resolved_model: str = ""
+
+        # Rule A: Single-channel tokens can rely directly on that channel's anthropic_model_map
+        if len(authorized) == 1 and authorized[0].anthropic_model_map:
+            mapped = match_anthropic_model(raw_requested_model, authorized[0].anthropic_model_map)
+            if mapped is not None:
+                resolved_upstream = authorized[0]
+                resolved_model = mapped
+                skip_upstream_model_map = True
+
+        # Rule B: Global cross-channel ANTHROPIC_MODEL_MAP (<channel>/<model>)
+        if resolved_upstream is None and router.global_anthropic_model_map:
+            mapped_global = match_anthropic_model(
+                raw_requested_model, router.global_anthropic_model_map
+            )
+            if mapped_global is not None:
+                resolved_upstream, resolved_model = router.resolve(
+                    mapped_global,
+                    allowed_channels=authorized_names,
+                )
+                _require_upstream_access(token, resolved_upstream)
+                skip_upstream_model_map = True
+
+        # Rule C: Fallback to standard router error
+        if resolved_upstream is None:
+            resolved_upstream, resolved_model = router.resolve(
+                raw_requested_model,
+                allowed_channels=authorized_names,
+            )
+            _require_upstream_access(token, resolved_upstream)
+
+        upstream = resolved_upstream
+        stripped_model = resolved_model
 
     routed_body = dict(body)
     routed_body["model"] = stripped_model
     openai_body, _ = anthropic_to_openai_request(
         routed_body,
-        model_map=upstream.anthropic_model_map,
+        model_map=None if skip_upstream_model_map else upstream.anthropic_model_map,
     )
     response_model = raw_requested_model or stripped_model
 
@@ -419,7 +512,10 @@ async def anthropic_count_tokens(
 @app.post("/v1/embeddings")
 async def embedding(request: Request, token: str = Depends(verify_authorization)):
     body = await parse_json_object_body(request)
-    upstream, stripped_model = router.resolve(body.get("model"))
+    upstream, stripped_model = router.resolve(
+        body.get("model"),
+        allowed_channels=_authorized_channel_names(token) if router.multi_mode else None,
+    )
     _require_upstream_access(token, upstream)
     body["model"] = stripped_model
     return await _run_with_disconnect_cancel(
@@ -431,11 +527,7 @@ async def embedding(request: Request, token: str = Depends(verify_authorization)
 @app.get("/health")
 async def health_check(token: str = Depends(verify_authorization)):
     logger.debug("Health check endpoint called")
-    visible_upstreams = [
-        u.name
-        for u in router.ordered
-        if _token_matches(token, _effective_upstream_tokens(u))
-    ]
+    visible_upstreams = _authorized_channel_names(token)
     return {"status": "healthy", "upstreams": visible_upstreams}
 
 
