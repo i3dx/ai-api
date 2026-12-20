@@ -419,7 +419,13 @@ async def anthropic_messages(
     else:
         raise HTTPException(status_code=400, detail="'stream' must be a boolean.")
 
-    raw_requested_model = str(body.get("model") or "").strip()
+    raw_model_field = body.get("model")
+    if raw_model_field is None:
+        raw_requested_model = ""
+    elif isinstance(raw_model_field, str):
+        raw_requested_model = raw_model_field.strip()
+    else:
+        raise HTTPException(status_code=400, detail="'model' must be a string.")
     skip_upstream_model_map = False
     if not router.multi_mode:
         upstream, stripped_model = router.resolve(raw_requested_model)
@@ -436,7 +442,7 @@ async def anthropic_messages(
         resolved_upstream: UpstreamRuntime | None = None
         resolved_model: str = ""
 
-        # Rule A: Single-channel tokens can rely directly on that channel's anthropic_model_map
+        # Rule A: Single-channel tokens try that channel's own anthropic_model_map first
         if len(authorized) == 1 and authorized[0].anthropic_model_map:
             mapped = match_anthropic_model(raw_requested_model, authorized[0].anthropic_model_map)
             if mapped is not None:
@@ -444,7 +450,7 @@ async def anthropic_messages(
                 resolved_model = mapped
                 skip_upstream_model_map = True
 
-        # Rule B: Global cross-channel ANTHROPIC_MODEL_MAP (<channel>/<model>)
+        # Rule B: Unmatched requests fall back to global cross-channel ANTHROPIC_MODEL_MAP (<channel>/<model>)
         if resolved_upstream is None and router.global_anthropic_model_map:
             mapped_global = match_anthropic_model(
                 raw_requested_model, router.global_anthropic_model_map

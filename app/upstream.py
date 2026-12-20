@@ -1377,33 +1377,35 @@ class UpstreamRuntime:
         self._models_cache_expires_at = 0.0
         self._models_cache_next_retry_at = 0.0
 
-    def _has_fresh_models_cache(self, now: float) -> bool:
-        return self._models_cache_payload is not None and (
+    def _get_fresh_models_cache(self, now: float) -> dict | None:
+        cached = self._models_cache_payload
+        if cached is not None and (
             now < self._models_cache_expires_at or now < self._models_cache_next_retry_at
+        ):
+            return cached
+        return None
+
+    def _serve_cached_models(self, cached: dict) -> dict:
+        logger.debug(
+            f"[upstream={self.name}] Serving /models from cache "
+            f"({len(cached['data'])} models)"
         )
+        return copy.deepcopy(cached)
 
     async def get_models(self, *, force_refresh: bool = False):
         if self.models_cache_ttl_seconds <= 0:
             return await self.call_with_retry("/models", method="GET")
 
-        now = time.monotonic()
-        if not force_refresh and self._has_fresh_models_cache(now):
-            assert self._models_cache_payload is not None
-            logger.debug(
-                f"[upstream={self.name}] Serving /models from cache "
-                f"({len(self._models_cache_payload['data'])} models)"
-            )
-            return copy.deepcopy(self._models_cache_payload)
+        if not force_refresh:
+            cached = self._get_fresh_models_cache(time.monotonic())
+            if cached is not None:
+                return self._serve_cached_models(cached)
 
         async with self.models_cache_lock:
-            now = time.monotonic()
-            if not force_refresh and self._has_fresh_models_cache(now):
-                assert self._models_cache_payload is not None
-                logger.debug(
-                    f"[upstream={self.name}] Serving /models from cache "
-                    f"({len(self._models_cache_payload['data'])} models)"
-                )
-                return copy.deepcopy(self._models_cache_payload)
+            if not force_refresh:
+                cached = self._get_fresh_models_cache(time.monotonic())
+                if cached is not None:
+                    return self._serve_cached_models(cached)
 
             try:
                 payload = await self.call_with_retry("/models", method="GET")

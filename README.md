@@ -73,7 +73,7 @@
 - **模型列表聚合与缓存**：`GET /v1/models` 会汇总所有上游的模型并自动加上 `<渠道>/` 前缀（也支持 `GET /v1/models?upstream=<渠道名>` 单独查询）；每个上游的模型列表默认在内存中缓存 1 天（`MODELS_CACHE_TTL_SECONDS=86400.0`，支持单上游 `models_cache_ttl_seconds` 覆盖），并发请求自动合并且不缓存错误响应，过期刷新失败时自动兜底返回旧缓存，必要时可通过 `?refresh=true` 强制刷新。
 - **Claude Code 多上游用法**：客户端只需设置 `ANTHROPIC_BASE_URL` 与 `ANTHROPIC_AUTH_TOKEN`，无需在客户端重复配置 `ANTHROPIC_DEFAULT_*_MODEL`：
   - 在 `.env` 中通过全局 `ANTHROPIC_MODEL_MAP` 将档位映射到 `<渠道>/<模型>`（如 `'{"fable":"gemini/gemini-2.5-pro","opus":"gemini/gemini-2.5-pro","sonnet":"openai/gpt-4.1","haiku":"gemini/gemini-2.5-flash"}'`），Claude Code 发出的 `claude-fable-*`、`claude-opus-*`、`claude-sonnet-*`、`claude-haiku-*` 等无前缀请求会自动分发到对应渠道并保持原 `model` 名回传；多上游模式下全局 `ANTHROPIC_MODEL_MAP` 不会再被各上游继承，避免双重映射。
-  - 若某个 Token 仅被授权访问单个上游渠道，可直接依赖该上游的 `anthropic_model_map`（无需全局 `ANTHROPIC_MODEL_MAP`）接管无前缀请求。
+  - 若某个 Token 仅被授权访问单个上游渠道，无前缀请求会优先匹配该上游的 `anthropic_model_map`；未命中时仍会回退匹配全局 `ANTHROPIC_MODEL_MAP`（若全局目标指向其他无权渠道则返回 `401`）。
   - 显式带前缀的请求（如 `ANTHROPIC_MODEL="openai/sonnet"` 或 `"openai/gpt-4.1"`）依然直接路由到指定渠道，再应用该上游自身的 `anthropic_model_map`。
 
 ## 兼容后端
