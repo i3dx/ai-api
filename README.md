@@ -72,7 +72,7 @@
 - **禁止跨上游故障转移**：请求一旦命中某个渠道，只在该渠道自身的 `api_keys` 内轮询与重试；若该渠道全部 Key 受限或上游报错，直接将错误返回给下游，**绝不会回退到其他上游**。
 - **模型列表聚合与缓存**：`GET /v1/models` 会汇总所有上游的模型并自动加上 `<渠道>/` 前缀（也支持 `GET /v1/models?upstream=<渠道名>` 单独查询）；每个上游的模型列表默认在内存中缓存 1 天（`MODELS_CACHE_TTL_SECONDS=86400.0`，支持单上游 `models_cache_ttl_seconds` 覆盖），并发请求自动合并且不缓存错误响应，过期刷新失败时自动兜底返回旧缓存，必要时可通过 `?refresh=true` 强制刷新。
 - **Claude Code 多上游用法**：客户端只需设置 `ANTHROPIC_BASE_URL` 与 `ANTHROPIC_AUTH_TOKEN`，无需在客户端重复配置 `ANTHROPIC_DEFAULT_*_MODEL`：
-  - 在 `.env` 中通过全局 `ANTHROPIC_MODEL_MAP` 将档位映射到 `<渠道>/<模型>`（如 `'{"opus":"gemini/gemini-2.5-pro","sonnet":"openai/gpt-4.1","haiku":"gemini/gemini-2.5-flash"}'`），Claude Code 发出的 `claude-opus-*`、`claude-sonnet-*`、`claude-haiku-*` 等无前缀请求会自动分发到对应渠道并保持原 `model` 名回传；多上游模式下全局 `ANTHROPIC_MODEL_MAP` 不会再被各上游继承，避免双重映射。
+  - 在 `.env` 中通过全局 `ANTHROPIC_MODEL_MAP` 将档位映射到 `<渠道>/<模型>`（如 `'{"fable":"gemini/gemini-2.5-pro","opus":"gemini/gemini-2.5-pro","sonnet":"openai/gpt-4.1","haiku":"gemini/gemini-2.5-flash"}'`），Claude Code 发出的 `claude-fable-*`、`claude-opus-*`、`claude-sonnet-*`、`claude-haiku-*` 等无前缀请求会自动分发到对应渠道并保持原 `model` 名回传；多上游模式下全局 `ANTHROPIC_MODEL_MAP` 不会再被各上游继承，避免双重映射。
   - 若某个 Token 仅被授权访问单个上游渠道，可直接依赖该上游的 `anthropic_model_map`（无需全局 `ANTHROPIC_MODEL_MAP`）接管无前缀请求。
   - 显式带前缀的请求（如 `ANTHROPIC_MODEL="openai/sonnet"` 或 `"openai/gpt-4.1"`）依然直接路由到指定渠道，再应用该上游自身的 `anthropic_model_map`。
 
@@ -149,9 +149,9 @@ MODELS_CACHE_TTL_SECONDS=86400.0
 - `ANTHROPIC_MODEL_MAP`：可选，Anthropic 接口请求模型名到上游模型名的 JSON 映射（默认 `{}`）。按以下 **4 级优先级**匹配：
   1. **精确匹配**（先区分大小写，再忽略大小写）
   2. **Glob 通配符匹配**（支持 `*`、`?`，按非通配符字面长度从长到短优先，如 `"claude-sonnet-4-*"` 优先于 `"claude-*"`）
-  3. **Claude 家族短名匹配**（内置 `opus`、`sonnet`、`haiku` 词边界匹配，无需记忆具体日期或后缀如 `[1m]`，直接写 `'{"opus":"...","sonnet":"...","haiku":"..."}'` 即可）
+  3. **Claude 家族短名匹配**（内置 `opus`、`sonnet`、`haiku`、`fable` 词边界匹配，无需记忆具体日期或后缀如 `[1m]`，直接写 `'{"opus":"...","sonnet":"...","haiku":"...","fable":"..."}'` 即可）
   4. **全局兜底 `"*"`**（最低优先级）
-  在多上游模式下，全局 `ANTHROPIC_MODEL_MAP` 的目标值**必须**使用 `<渠道>/<模型>` 格式指向已配置的渠道（支持不同档位路由到不同上游），且不会下发给各上游的 `anthropic_model_map`；单上游的 `anthropic_model_map` 仅填写上游真实模型名。在 Linux Shell、`docker run -e` 或可能被 `source` 的 `.env` 中配置时，**最外层务必用单引号包裹**，避免 Shell 吃掉双引号并展开 `*` 通配符，例如：`ANTHROPIC_MODEL_MAP='{"opus":"gpt-4.1","sonnet":"gpt-4.1","haiku":"gpt-4.1-mini"}'`
+  在多上游模式下，全局 `ANTHROPIC_MODEL_MAP` 的目标值**必须**使用 `<渠道>/<模型>` 格式指向已配置的渠道（支持不同档位路由到不同上游），且不会下发给各上游的 `anthropic_model_map`；单上游的 `anthropic_model_map` 仅填写上游真实模型名。在 Linux Shell、`docker run -e` 或可能被 `source` 的 `.env` 中配置时，**最外层务必用单引号包裹**，避免 Shell 吃掉双引号并展开 `*` 通配符，例如：`ANTHROPIC_MODEL_MAP='{"fable":"gpt-4.1","opus":"gpt-4.1","sonnet":"gpt-4.1","haiku":"gpt-4.1-mini"}'`
 - `GLOBAL_THROTTLE_INTERVAL`：任意两次请求发送之间的最小全局间隔，单位秒，默认 `1.0`
 - `KEY_THROTTLE_INTERVAL`：单 Key 两次使用之间的最小间隔（默认 `RATE_LIMIT_PER_MODEL=false` 时按整个 `Key` 合并计算；设为 `true` 时按 `(Key, Model)` 独立计算），单位秒，默认 `6.0`
 - `RPM_COOLDOWN_SECONDS`：触发 RPM/TPM/通用 `429` 后记录的 Key 基础冷却时长（与上游 `Retry-After` 取较大值，且连续触发时按指数翻倍退避），默认 `60.0`
@@ -344,8 +344,8 @@ Content-Type: application/json
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
 export ANTHROPIC_AUTH_TOKEN="client-token-1"
 # 服务端配置 ANTHROPIC_MODEL_MAP 后，客户端无需设置 ANTHROPIC_MODEL 或 ANTHROPIC_DEFAULT_*_MODEL
-# 单上游示例：ANTHROPIC_MODEL_MAP='{"opus":"gpt-4.1","sonnet":"gpt-4.1","haiku":"gpt-4.1-mini"}'
-# 多上游示例：ANTHROPIC_MODEL_MAP='{"opus":"gemini/gemini-2.5-pro","sonnet":"openai/gpt-4.1","haiku":"gemini/gemini-2.5-flash"}'
+# 单上游示例：ANTHROPIC_MODEL_MAP='{"fable":"gpt-4.1","opus":"gpt-4.1","sonnet":"gpt-4.1","haiku":"gpt-4.1-mini"}'
+# 多上游示例：ANTHROPIC_MODEL_MAP='{"fable":"gemini/gemini-2.5-pro","opus":"gemini/gemini-2.5-pro","sonnet":"openai/gpt-4.1","haiku":"gemini/gemini-2.5-flash"}'
 claude
 ```
 

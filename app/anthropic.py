@@ -7,7 +7,7 @@ import secrets
 from typing import Any
 
 
-_ANTHROPIC_FAMILY_ALIASES = ("opus", "sonnet", "haiku")
+_ANTHROPIC_FAMILY_ALIASES = ("opus", "sonnet", "haiku", "fable")
 _ANTHROPIC_FAMILY_RE = {
     name: re.compile(rf"(?<![a-z0-9]){name}(?![a-z0-9])")
     for name in _ANTHROPIC_FAMILY_ALIASES
@@ -18,7 +18,7 @@ def match_anthropic_model(model: str, model_map: dict[str, str] | None = None) -
     """Match an Anthropic model name against model_map using 4-level priority:
     1. Exact match (case-sensitive, then case-insensitive)
     2. Glob pattern match ('*'/'?', sorted by literal specificity descending)
-    3. Claude family alias shorthand ('opus', 'sonnet', 'haiku' word boundary)
+    3. Claude family alias shorthand ('opus', 'sonnet', 'haiku', 'fable' word boundary)
     4. Catch-all '*'
     """
     if not isinstance(model, str):
