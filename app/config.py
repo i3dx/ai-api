@@ -220,10 +220,10 @@ class Settings(BaseSettings):
     ANTHROPIC_MODEL_MAP: Dict[str, str] = {}  # 可选：Anthropic 接口模型名到上游模型名的映射
     GLOBAL_THROTTLE_INTERVAL: float = 1.0  # 全局最小发送间隔（秒）
     KEY_THROTTLE_INTERVAL: float = 6.0     # 同一 Key 最小使用间隔（秒）
-    RPM_COOLDOWN_SECONDS: float = 60.0             # RPM/TPM/通用 429 触发后该 key 的基础冷却时长（秒，按 60s 窗口起跳，连续触发指数退避）
+    RPM_COOLDOWN_SECONDS: float = 60.0             # RPM/TPM/通用 429 触发后该 key 的固定冷却时长（秒，与更大的 Retry-After 取较大值）
     RPD_COOLDOWN_SECONDS: float = 14400.0          # RPD/TPD 每日限额 429 触发后该 key 的兜底长冷却时长（秒；配置 RPD_RESET_TIMEZONE 后按重置午夜计算，0 表示禁用）
     RPD_RESET_TIMEZONE: Optional[str] = None       # 可选：RPD/TPD 配额重置时区（如 "America/Los_Angeles" 或 "UTC"）；未返回 Retry-After 时优先按该时区下一个 00:00 冷却
-    SERVER_ERROR_COOLDOWN_SECONDS: float = 60.0    # 5xx（如 503）/瞬时网络异常触发后的基础冷却时长（秒，连续触发指数退避）
+    SERVER_ERROR_COOLDOWN_SECONDS: float = 60.0    # 5xx（如 503）/瞬时网络异常触发后的固定冷却时长（秒，同时用于单 Key 与作用域熔断，与更大的 Retry-After 取较大值）
     MAX_RPM_KEY_RETRIES: int = 1                   # RPM/RPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
     MAX_TPM_KEY_RETRIES: int = 1                   # TPM/TPD 429 时单次请求最多额外切换的 Key 次数（0 表示立即终止）
     MAX_TRANSIENT_RETRIES: int = 1                 # 服务端报错（5xx）与瞬时网络故障时最多切换不同 Key 重试的次数（0 表示不重试）

@@ -42,10 +42,9 @@ MAX_MODEL_SCOPES = 1024
 CLIENT_DISCONNECT_CHECK_INTERVAL = 0.5
 LONG_COOLDOWN_KINDS = {"rpd", "tpd"}
 SERVER_ERROR_COOLDOWN_KIND = "5xx"
-MAX_SHORT_COOLDOWN_BACKOFF_EXP = 4  # 连续冷却最多翻倍至 2^4 = 16x
-DEFAULT_MAX_COOLDOWN_CAP_SECONDS = 1800.0
 AVAILABILITY_ERROR_STATUSES = {502, 503, 504}
-SCOPE_5XX_BREAKER_THRESHOLD = 2
+SCOPE_5XX_BREAKER_THRESHOLD = 3
+SCOPE_5XX_STREAK_WINDOW_SECONDS = 60.0
 HALF_OPEN_PROBE_WAIT_SECONDS = 5.0
 DEFAULT_MODELS_CACHE_TTL_SECONDS = 86400.0
 EMPTY_MODELS_CACHE_TTL_SECONDS = 60.0
@@ -203,7 +202,7 @@ def classify_429(response_text: str) -> str:
       'tpm'               - 每分钟 Token 用量超限（跨项目 key 可能有效，短冷却 + 有限次换 key）
       'rpd'               - 每日请求数超限（换 key 有效，长冷却）
       'rpm'               - 每分钟/每秒请求频率超限或通用资源限流（换 key 有效，短冷却）
-      'unknown'           - 无法细分，按短冷却与 RPM 切换上限保守处理
+      'unknown'           - 无法细分，按短冷却处理，停止换 key 并返回 X-Should-Retry: false
     """
     text_lower = response_text.lower()
 
@@ -496,10 +495,10 @@ class UpstreamRuntime:
         self.key_throttle_locks: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
         self.key_rpm_cooldown_until: dict[tuple[str, str], float] = {}
         self.key_cooldown_kinds: dict[tuple[str, str], str] = {}
-        self.key_consecutive_429: dict[tuple[str, str], int] = {}
         self.scope_5xx_cooldown_until: dict[str, tuple[float, int]] = {}
         self.scope_5xx_streak: dict[str, int] = {}
-        self.scope_5xx_breaker_streak: dict[str, int] = {}
+        self.scope_5xx_last_failure_at: dict[str, float] = {}
+        self.scope_5xx_half_open: set[str] = set()
         self.scope_5xx_half_open_token: dict[str, object] = {}
         self.scope_5xx_half_open_status: dict[str, int] = {}
 
@@ -567,18 +566,15 @@ class UpstreamRuntime:
                         break
         return lock
 
-    def _reset_key_429_streak(self, api_key: str, model: str = DEFAULT_MODEL_SCOPE) -> None:
-        norm_model = self._normalize_scope_model(model)
-        self.key_consecutive_429.pop((api_key, norm_model), None)
-
     def _reset_scope_5xx_state(self, model: str = DEFAULT_MODEL_SCOPE, *, reset_breaker: bool = True) -> None:
         norm_model = self._normalize_scope_model(model)
         self.scope_5xx_streak.pop(norm_model, None)
+        self.scope_5xx_last_failure_at.pop(norm_model, None)
         self.scope_5xx_cooldown_until.pop(norm_model, None)
         self.scope_5xx_half_open_token.pop(norm_model, None)
         self.scope_5xx_half_open_status.pop(norm_model, None)
         if reset_breaker:
-            self.scope_5xx_breaker_streak.pop(norm_model, None)
+            self.scope_5xx_half_open.discard(norm_model)
 
     def _release_half_open_probe(self, session: _RetrySession) -> None:
         token = session.half_open_probe_token
@@ -592,21 +588,34 @@ class UpstreamRuntime:
             self.scope_5xx_half_open_status.pop(norm_model, None)
 
     def _record_success(self, api_key: str, model: str = DEFAULT_MODEL_SCOPE) -> None:
-        self._reset_key_429_streak(api_key, model=model)
         self._reset_scope_5xx_state(model=model, reset_breaker=True)
 
-    def _max_short_cooldown_cap(self, base_cooldown: float) -> float:
-        if self.rpd_cooldown_seconds > 0:
-            return max(base_cooldown, self.rpd_cooldown_seconds)
-        return max(base_cooldown, DEFAULT_MAX_COOLDOWN_CAP_SECONDS)
-
     def _evict_scope_5xx_entries(self, now: float) -> None:
+        if len(self.scope_5xx_streak) > MAX_MODEL_SCOPES:
+            window = max(SCOPE_5XX_STREAK_WINDOW_SECONDS, self.server_error_cooldown_seconds)
+            stale_streaks = [
+                m
+                for m, ts in self.scope_5xx_last_failure_at.items()
+                if (now - ts) > window and m not in self.scope_5xx_cooldown_until
+            ]
+            for m in stale_streaks:
+                self.scope_5xx_streak.pop(m, None)
+                self.scope_5xx_last_failure_at.pop(m, None)
+            while len(self.scope_5xx_streak) > MAX_MODEL_SCOPES:
+                oldest = min(
+                    self.scope_5xx_streak,
+                    key=lambda m: self.scope_5xx_last_failure_at.get(m, 0.0),
+                )
+                self.scope_5xx_streak.pop(oldest, None)
+                self.scope_5xx_last_failure_at.pop(oldest, None)
+
         if len(self.scope_5xx_cooldown_until) <= MAX_MODEL_SCOPES:
             return
         expired = [m for m, (exp, _) in self.scope_5xx_cooldown_until.items() if exp <= now]
         for m in expired:
             self.scope_5xx_cooldown_until.pop(m, None)
             self.scope_5xx_streak.pop(m, None)
+            self.scope_5xx_last_failure_at.pop(m, None)
             self.scope_5xx_half_open_status.pop(m, None)
         while len(self.scope_5xx_cooldown_until) > MAX_MODEL_SCOPES:
             oldest = min(
@@ -615,7 +624,8 @@ class UpstreamRuntime:
             )
             self.scope_5xx_cooldown_until.pop(oldest, None)
             self.scope_5xx_streak.pop(oldest, None)
-            self.scope_5xx_breaker_streak.pop(oldest, None)
+            self.scope_5xx_last_failure_at.pop(oldest, None)
+            self.scope_5xx_half_open.discard(oldest)
             self.scope_5xx_half_open_status.pop(oldest, None)
 
     def _record_scope_5xx_failure(
@@ -631,42 +641,45 @@ class UpstreamRuntime:
         existing = self.scope_5xx_cooldown_until.get(norm_model)
         if existing is not None and now < existing[0]:
             # Breaker is already open (e.g., an older pre-breaker in-flight request finished late);
-            # avoid stacking breaker_streak / cooldowns in the same failure window.
+            # avoid extending cooldowns in the same failure window.
             self.scope_5xx_half_open_token.pop(norm_model, None)
             self.scope_5xx_half_open_status.pop(norm_model, None)
             return existing[0] - now
 
-        streak = self.scope_5xx_streak.get(norm_model, 0) + 1
-        self.scope_5xx_streak[norm_model] = streak
-        breaker_streak = self.scope_5xx_breaker_streak.get(norm_model, 0)
+        last_failure_at = self.scope_5xx_last_failure_at.get(norm_model)
+        window = max(SCOPE_5XX_STREAK_WINDOW_SECONDS, self.server_error_cooldown_seconds)
+        if last_failure_at is not None and (now - last_failure_at) > window:
+            prev_streak = 0
+        else:
+            prev_streak = self.scope_5xx_streak.get(norm_model, 0)
 
-        # Trip immediately on half-open probe failure (breaker_streak > 0),
-        # or after SCOPE_5XX_BREAKER_THRESHOLD consecutive availability errors.
-        should_trip = breaker_streak > 0 or streak >= SCOPE_5XX_BREAKER_THRESHOLD
+        streak = prev_streak + 1
+        self.scope_5xx_streak[norm_model] = streak
+        self.scope_5xx_last_failure_at[norm_model] = now
+        in_half_open = norm_model in self.scope_5xx_half_open
+
+        # Trip immediately on half-open probe failure,
+        # or after SCOPE_5XX_BREAKER_THRESHOLD consecutive availability errors within the window.
+        should_trip = in_half_open or streak >= SCOPE_5XX_BREAKER_THRESHOLD
         if not should_trip:
+            self._evict_scope_5xx_entries(now)
             return 0.0
 
         self.scope_5xx_half_open_token.pop(norm_model, None)
         self.scope_5xx_half_open_status.pop(norm_model, None)
 
-        next_breaker_streak = breaker_streak + 1
-        base = self.server_error_cooldown_seconds
-        if base > 0:
-            multiplier = 2 ** min(next_breaker_streak - 1, MAX_SHORT_COOLDOWN_BACKOFF_EXP)
-            cooldown = min(base * multiplier, self._max_short_cooldown_cap(base))
-        else:
-            cooldown = 0.0
+        cooldown = self.server_error_cooldown_seconds if self.server_error_cooldown_seconds > 0 else 0.0
         if retry_after_seconds is not None and retry_after_seconds > 0:
             cooldown = max(cooldown, retry_after_seconds)
         if cooldown <= 0:
             return 0.0
 
-        self.scope_5xx_breaker_streak[norm_model] = next_breaker_streak
+        self.scope_5xx_half_open.add(norm_model)
         self.scope_5xx_cooldown_until[norm_model] = (now + cooldown, status_code)
         self._evict_scope_5xx_entries(now)
         logger.warning(
             f"Scope 5xx circuit breaker opened ({scope_label}, status={status_code}, "
-            f"cooldown={cooldown:.1f}s, breaker_streak={next_breaker_streak})"
+            f"cooldown={cooldown:.1f}s, failures={streak}, half_open={in_half_open})"
         )
         return cooldown
 
@@ -682,21 +695,13 @@ class UpstreamRuntime:
         scope_label = self._format_scope_log(model, norm_model)
         if kind in LONG_COOLDOWN_KINDS:
             if self.rpd_reset_timezone and self.rpd_cooldown_seconds > 0:
-                default_cooldown = compute_seconds_until_midnight(self.rpd_reset_timezone)
+                cooldown = compute_seconds_until_midnight(self.rpd_reset_timezone)
             else:
-                default_cooldown = self.rpd_cooldown_seconds
+                cooldown = self.rpd_cooldown_seconds
         elif kind == SERVER_ERROR_COOLDOWN_KIND:
-            default_cooldown = self.server_error_cooldown_seconds
+            cooldown = self.server_error_cooldown_seconds
         else:
-            default_cooldown = self.rpm_cooldown_seconds
-
-        streak = self.key_consecutive_429.get(scope, 0) + 1
-
-        if kind not in LONG_COOLDOWN_KINDS and default_cooldown > 0:
-            multiplier = 2 ** min(streak - 1, MAX_SHORT_COOLDOWN_BACKOFF_EXP)
-            cooldown = min(default_cooldown * multiplier, self._max_short_cooldown_cap(default_cooldown))
-        else:
-            cooldown = default_cooldown
+            cooldown = self.rpm_cooldown_seconds
 
         if retry_after_seconds is not None and retry_after_seconds > 0:
             cooldown = max(cooldown, retry_after_seconds)
@@ -704,7 +709,6 @@ class UpstreamRuntime:
         if cooldown <= 0:
             self.key_rpm_cooldown_until.pop(scope, None)
             self.key_cooldown_kinds.pop(scope, None)
-            self.key_consecutive_429.pop(scope, None)
             return 0.0
 
         now = time.monotonic()
@@ -720,7 +724,6 @@ class UpstreamRuntime:
         ):
             return existing_expire - now
 
-        self.key_consecutive_429[scope] = streak
         self.key_rpm_cooldown_until[scope] = new_expire
         if (
             existing_expire is not None
@@ -738,32 +741,15 @@ class UpstreamRuntime:
             for s in expired_scopes:
                 self.key_rpm_cooldown_until.pop(s, None)
                 self.key_cooldown_kinds.pop(s, None)
-                self.key_consecutive_429.pop(s, None)
             while len(self.key_rpm_cooldown_until) > max_entries:
                 oldest_scope = min(
                     self.key_rpm_cooldown_until, key=lambda s: self.key_rpm_cooldown_until[s]
                 )
                 self.key_rpm_cooldown_until.pop(oldest_scope, None)
                 self.key_cooldown_kinds.pop(oldest_scope, None)
-                self.key_consecutive_429.pop(oldest_scope, None)
 
-        if len(self.key_consecutive_429) > max_entries:
-            inactive_scopes = [
-                s
-                for s in self.key_consecutive_429
-                if self.key_rpm_cooldown_until.get(s, 0.0) <= now
-            ]
-            for s in inactive_scopes:
-                self.key_consecutive_429.pop(s, None)
-                if len(self.key_consecutive_429) <= max_entries:
-                    break
-            while len(self.key_consecutive_429) > max_entries:
-                oldest_streak_scope = next(iter(self.key_consecutive_429))
-                self.key_consecutive_429.pop(oldest_streak_scope, None)
-
-        streak_info = f", streak={streak}" if streak > 1 else ""
         logger.info(
-            f"Key {mask_key(api_key)} ({scope_label}) marked {kind.upper()} cooldown for {cooldown:.1f}s{streak_info}"
+            f"Key {mask_key(api_key)} ({scope_label}) marked {kind.upper()} cooldown for {cooldown:.1f}s"
         )
         return cooldown
 
@@ -1016,6 +1002,7 @@ class UpstreamRuntime:
                 )
             self.scope_5xx_cooldown_until.pop(norm_model, None)
             self.scope_5xx_streak.pop(norm_model, None)
+            self.scope_5xx_last_failure_at.pop(norm_model, None)
             self.scope_5xx_half_open_status.setdefault(norm_model, status_code)
 
         in_flight_token = self.scope_5xx_half_open_token.get(norm_model)
@@ -1055,7 +1042,7 @@ class UpstreamRuntime:
         if (
             session is not None
             and session.half_open_probe_token is None
-            and self.scope_5xx_breaker_streak.get(norm_model, 0) > 0
+            and norm_model in self.scope_5xx_half_open
         ):
             token = object()
             self.scope_5xx_half_open_token[norm_model] = token
@@ -1063,8 +1050,7 @@ class UpstreamRuntime:
             session.half_open_probe_token = token
             session.half_open_scope_model = norm_model
             logger.info(
-                f"{prefix}Allowing single 5xx half-open probe "
-                f"({scope_label}, breaker_streak={self.scope_5xx_breaker_streak[norm_model]})"
+                f"{prefix}Allowing single 5xx half-open probe ({scope_label})"
             )
 
     def _max_total_switches(self) -> int:
@@ -1116,9 +1102,6 @@ class UpstreamRuntime:
                     ),
                 )
 
-            # Reachable upstream: clear any prior 5xx availability streak
-            self._reset_scope_5xx_state(model=model, reset_breaker=True)
-
             applied_cooldown = self.mark_key_cooldown(
                 api_key,
                 kind=kind,
@@ -1130,7 +1113,8 @@ class UpstreamRuntime:
 
             cap = self.max_tpm_key_retries if kind in {"tpm", "tpd"} else self.max_rpm_key_retries
             can_switch = (
-                session.rate_limit_switches < cap
+                kind != "unknown"
+                and session.rate_limit_switches < cap
                 and session.total_switches < max_total
                 and self._has_available_key(session.tried_keys, model=model)
             )
@@ -1149,6 +1133,11 @@ class UpstreamRuntime:
             if effective_retry_after > 0 and not response_text:
                 default_detail = f"{default_detail[:-1]} Please retry after {math.ceil(effective_retry_after)}s."
 
+            should_retry = (
+                False
+                if kind == "unknown" or self._all_keys_in_long_cooldown(model=model)
+                else None
+            )
             session.last_error = HTTPException(
                 status_code=429,
                 detail=response_text or default_detail,
@@ -1156,9 +1145,17 @@ class UpstreamRuntime:
                     effective_retry_after if effective_retry_after > 0 else None,
                     raw_retry_after=str(retry_after_header) if retry_after_header else None,
                     attempts=session.attempts,
-                    should_retry=False if self._all_keys_in_long_cooldown(model=model) else None,
+                    should_retry=should_retry,
                 ),
             )
+
+            if kind == "unknown":
+                logger.warning(
+                    f"{prefix}UNKNOWN 429 rate limited with key {mask_key(api_key)} "
+                    f"({scope_label}, {len(session.tried_keys)}/{len(self.api_keys)} keys tried); "
+                    f"stopping key rotation: {snippet}"
+                )
+                raise session.last_error
 
             if can_switch:
                 session.rate_limit_switches += 1
