@@ -417,6 +417,130 @@ def restore_gemini_thought_signatures(messages: list) -> tuple[list, int, int]:
     return messages, restored_from_cache, fallback_injected
 
 
+def _extract_tool_image_parts(
+    content: list,
+) -> tuple[str | None, list[dict]]:
+    """Split OpenAI multimodal tool content into plain text and `image_url` parts.
+
+    Returns ``(None, [])`` when the list contains no `image_url` parts so callers
+    leave unrelated list content untouched.
+    """
+    text_parts: list[str] = []
+    image_parts: list[dict] = []
+    dropped_part_types: list[str] = []
+
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            image_parts.append(part)
+        elif isinstance(part, dict) and part.get("type") == "text":
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                text_parts.append(text)
+        elif isinstance(part, str):
+            if part:
+                text_parts.append(part)
+        else:
+            part_type = (
+                str(part.get("type") or "unknown")
+                if isinstance(part, dict)
+                else type(part).__name__
+            )
+            dropped_part_types.append(part_type)
+            text_parts.append(f"[Unsupported tool content part omitted: {part_type}]")
+
+    if not image_parts:
+        return None, []
+
+    if dropped_part_types:
+        logger.warning(
+            "Dropped non-text/non-image_url part(s) when relocating Gemini tool image "
+            f"(types={dropped_part_types})"
+        )
+
+    noun = "Image" if len(image_parts) == 1 else "Images"
+    tool_text = (
+        "\n".join(text_parts)
+        if text_parts
+        else f"[{noun} returned in the following user message.]"
+    )
+    return tool_text, image_parts
+
+
+def _tool_image_label(message: dict, count: int) -> str:
+    tool_ref = message.get("name") or message.get("tool_call_id")
+    noun = "Image" if count == 1 else "Images"
+    if isinstance(tool_ref, str) and tool_ref.strip():
+        return f"[{noun} returned by tool {tool_ref.strip()}]"
+    return f"[{noun} returned by tool]"
+
+
+def relocate_gemini_tool_images(messages: list) -> tuple[list, int]:
+    """Move `image_url` parts out of `role: "tool"` messages for Gemini compatibility.
+
+    Gemini's OpenAI-compatible layer accepts `image_url` parts in `user` messages
+    but rejects them inside `tool` messages with
+    `HTTP 400: Invalid content part type: image_url`.
+
+    For each contiguous run of `tool` messages, image parts are stripped from the
+    tool content (leaving plain text) and placed right after the run: merged into
+    the start of an immediately following `user` message to preserve role
+    alternation, or inserted as a new `user` message otherwise.
+    """
+    if not messages:
+        return messages, 0
+
+    relocated_count = 0
+    result: list = []
+    pending_parts: list[dict] = []
+
+    def _flush_into_user(next_msg: dict | None = None) -> dict:
+        if next_msg is None:
+            return {"role": "user", "content": list(pending_parts)}
+        merged = dict(next_msg)
+        existing = merged.get("content")
+        if isinstance(existing, list):
+            merged["content"] = [*pending_parts, *existing]
+        elif isinstance(existing, str) and existing:
+            merged["content"] = [*pending_parts, {"type": "text", "text": existing}]
+        else:
+            merged["content"] = list(pending_parts)
+        return merged
+
+    for message in messages:
+        is_tool = isinstance(message, dict) and message.get("role") == "tool"
+        if is_tool:
+            content = message.get("content")
+            if isinstance(content, list):
+                tool_text, image_parts = _extract_tool_image_parts(content)
+                if image_parts:
+                    updated_tool = dict(message)
+                    updated_tool["content"] = tool_text
+                    result.append(updated_tool)
+                    pending_parts.append(
+                        {"type": "text", "text": _tool_image_label(message, len(image_parts))}
+                    )
+                    pending_parts.extend(image_parts)
+                    relocated_count += len(image_parts)
+                    continue
+            result.append(message)
+            continue
+
+        if pending_parts:
+            if isinstance(message, dict) and message.get("role") == "user":
+                result.append(_flush_into_user(message))
+                pending_parts = []
+                continue
+            result.append(_flush_into_user())
+            pending_parts = []
+
+        result.append(message)
+
+    if pending_parts:
+        result.append(_flush_into_user())
+
+    return result, relocated_count
+
+
 def prepare_chat_body(
     body: dict,
     backend_mode: str | None = None,
@@ -456,6 +580,13 @@ def prepare_chat_body(
             logger.info(
                 "Prepared Gemini thought signatures "
                 f"(restored={restored_count}, fallback={fallback_count})"
+            )
+        prepared["messages"], relocated_count = relocate_gemini_tool_images(
+            prepared["messages"]
+        )
+        if relocated_count:
+            logger.info(
+                f"Relocated Gemini tool message image parts to user message (count={relocated_count})"
             )
 
     return prepared
